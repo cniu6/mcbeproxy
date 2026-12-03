@@ -53,6 +53,12 @@ const (
 	netherNetRelayProbeTimeout       = 4 * time.Second
 	netherNetRelayInitialProbeWait   = 200 * time.Millisecond
 	netherNetRelayOfferTimeout       = 15 * time.Second
+	netherNetRelayFailureThreshold   = 3
+	netherNetRelayFailureWindow      = 10 * time.Minute
+	netherNetRelayDegradeMin         = time.Minute
+	netherNetRelayDegradeMax         = 5 * time.Minute
+	netherNetRelayProbeGrace         = 2 * time.Minute
+	netherNetRelayProbeRetry         = 10 * time.Second
 	netherNetRelayWriteQueue         = 128
 	netherNetRelayPacketSize         = 2048
 	netherNetMaxSDPSize              = 1 << 20
@@ -115,6 +121,14 @@ type netherNetRelay struct {
 
 	firstProbe     chan struct{} // closed when the first upstream probe has finished
 	firstProbeOnce sync.Once
+
+	healthMu      sync.Mutex
+	failStreak    int
+	lastFailAt    time.Time
+	degradeStreak int
+	degradedUntil time.Time
+	lastGoodAt    time.Time
+	retryAt       time.Time
 }
 
 type netherNetSession struct {
@@ -468,7 +482,9 @@ func (r *netherNetRelay) forwardDownstream(s *netherNetSession) {
 		_, err = r.udp.WriteToUDPAddrPort(buf[:n], to)
 		rawUDPRecordWriteLatency(&s.lastWriteClient, &s.maxWriteClient, &s.slowWriteClient, time.Since(started))
 		if err == nil {
-			s.packetsDown.Add(1)
+			if s.packetsDown.Add(1) == 1 {
+				r.recordMediaOK()
+			}
 			s.bytesDown.Add(int64(n))
 		} else if isTimeoutError(err) {
 			s.clientWriteTimeouts.Add(1)
@@ -527,12 +543,19 @@ func (r *netherNetRelay) closeSession(s *netherNetSession, reason string) {
 			r.serverID, netherNetAddrText(s.client.Load()), reason, time.Since(s.created).Round(time.Second),
 			s.packetsUp.Load(), s.packetsDown.Load(), s.bytesUp.Load(), s.bytesDown.Load(),
 			s.writeTimeouts.Load(), s.writeErrors.Load(), paths, s.pathSwitches.Load(), s.secondaryChecks.Load())
+		if s.packetsDown.Load() == 0 && (reason == "client never reached the relay" || reason == "upstream closed" || reason == "idle") {
+			r.recordSetupFailure(reason)
+		}
 	})
 }
 
 // handleProbe answers GET /v1/join. A non-2xx makes the client fall back to
 // RakNet, so only say yes when the upstream really speaks NetherNet.
 func (r *netherNetRelay) handleProbe(w http.ResponseWriter, req *http.Request) {
+	if r.degraded(time.Now()) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	_, err := r.upstream(req.Context())
 	if errors.Is(err, errNetherNetUpstreamUnknown) {
 		// 客户端可能只做一次能力探测。首次请求允许快目标完成初探，但不
@@ -576,6 +599,10 @@ func (r *netherNetRelay) handleOffer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	req.Close = true
+	if r.degraded(time.Now()) {
+		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	networkID := req.PathValue("networkID")
 	// 新版规范将 NetworkID 定义为不透明字符串；校验交给目标服，不能
 	// 因旧库使用十进制 uint64 就在透明代理额外拒绝 GUID 等合法形式。
@@ -629,6 +656,7 @@ func (r *netherNetRelay) handleOffer(w http.ResponseWriter, req *http.Request) {
 	}
 	resp, err := r.httpClient.Do(upReq)
 	if err != nil {
+		r.recordSetupFailure("offer_transport")
 		logger.Warn("NetherNet relay: offer to upstream failed server=%s upstream=%s err=%v", r.serverID, base, err)
 		http.Error(w, "Timed out waiting for answer", http.StatusBadGateway)
 		return
@@ -636,10 +664,14 @@ func (r *netherNetRelay) handleOffer(w http.ResponseWriter, req *http.Request) {
 	answer, err := io.ReadAll(io.LimitReader(resp.Body, netherNetMaxSDPSize+1))
 	resp.Body.Close()
 	if err != nil || len(answer) > netherNetMaxSDPSize {
+		r.recordSetupFailure("answer_read")
 		http.Error(w, "Bad upstream answer", http.StatusBadGateway)
 		return
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !bytes.HasPrefix(answer, []byte("v=0")) {
+		if resp.StatusCode >= 500 || resp.StatusCode/100 == 2 {
+			r.recordSetupFailure("upstream_answer")
+		}
 		// Error codes and non-SDP bodies are the client's business.
 		w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 		w.WriteHeader(resp.StatusCode)
@@ -649,6 +681,7 @@ func (r *netherNetRelay) handleOffer(w http.ResponseWriter, req *http.Request) {
 
 	rewritten, err := r.bridge(ctx, req, string(answer), netherNetBridgeInfo{offer: offer, identity: identity})
 	if err != nil {
+		r.recordSetupFailure("bridge")
 		logger.Warn("NetherNet relay: cannot bridge answer server=%s err=%v", r.serverID, err)
 		http.Error(w, "An error has occurred while handling this request", http.StatusInternalServerError)
 		return
@@ -853,7 +886,8 @@ func (r *netherNetRelay) upstream(context.Context) (string, error) {
 	if r.upstreamErr != nil {
 		ttl = netherNetRelayUpstreamBadTTL
 	}
-	if time.Since(r.upstreamChecked) >= ttl && r.probing.CompareAndSwap(false, true) {
+	due := time.Since(r.upstreamChecked) >= ttl || (!r.retryAt.IsZero() && !time.Now().Before(r.retryAt))
+	if due && r.probing.CompareAndSwap(false, true) {
 		if r.track(1) {
 			go r.probeUpstream()
 		} else {
@@ -903,16 +937,25 @@ func (r *netherNetRelay) probeUpstream() {
 		err = errors.New("no upstream signaling endpoint")
 	}
 
+	now := time.Now()
 	r.upstreamMu.Lock()
 	defer r.upstreamMu.Unlock()
+	if err != nil && r.upstreamErr == nil && r.upstreamBase != "" && now.Sub(r.lastGoodAt) < netherNetRelayProbeGrace {
+		r.upstreamChecked, r.retryAt = now, now.Add(netherNetRelayProbeRetry)
+		logger.Info("NetherNet relay: upstream probe failed, keeping last good signaling: server=%s err=%v", r.serverID, err)
+		return
+	}
 	switch {
 	case err == nil && (r.upstreamBase != base || r.upstreamErr != nil || r.upstreamChecked.IsZero()):
 		logger.Info("NetherNet relay: upstream signaling server=%s base=%s", r.serverID, base)
 	case err != nil && r.upstreamErr == nil:
 		logger.Info("NetherNet relay: upstream has no NetherNet signaling, clients fall back to RakNet: server=%s err=%v", r.serverID, err)
 	}
-	r.upstreamBase, r.upstreamErr, r.upstreamChecked = base, err, time.Now()
+	r.upstreamBase, r.upstreamErr, r.upstreamChecked, r.retryAt = base, err, now, time.Time{}
 	r.upstreamProbe = probe
+	if err == nil {
+		r.lastGoodAt = now
+	}
 	r.firstProbeOnce.Do(func() { close(r.firstProbe) })
 }
 
@@ -926,6 +969,49 @@ func (r *netherNetRelay) configChanged() {
 	r.upstreamMu.Lock()
 	r.upstreamChecked = time.Time{}
 	r.upstreamMu.Unlock()
+}
+
+func (r *netherNetRelay) degraded(now time.Time) bool {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	return now.Before(r.degradedUntil)
+}
+
+func (r *netherNetRelay) recordSetupFailure(reason string) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	now := time.Now()
+	if now.Before(r.degradedUntil) {
+		return
+	}
+	if now.Sub(r.lastFailAt) > netherNetRelayFailureWindow {
+		r.failStreak = 0
+	}
+	r.lastFailAt = now
+	r.failStreak++
+	if r.failStreak < netherNetRelayFailureThreshold {
+		return
+	}
+	cooldown := netherNetRelayDegradeMax
+	if r.degradeStreak < 3 {
+		cooldown = netherNetRelayDegradeMin << r.degradeStreak
+	}
+	r.failStreak = 0
+	r.degradeStreak++
+	r.degradedUntil = now.Add(cooldown)
+	logger.Warn("NetherNet degraded: server=%s reason=%s, clients fall back to RakNet for %v", r.serverID, reason, cooldown)
+}
+
+func (r *netherNetRelay) recordMediaOK() {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if time.Now().Before(r.degradedUntil) {
+		return
+	}
+	if r.degradeStreak > 0 {
+		logger.Info("NetherNet recovered: server=%s", r.serverID)
+	}
+	r.failStreak, r.degradeStreak = 0, 0
 }
 
 // track registers n goroutines with the relay unless it is closing.
