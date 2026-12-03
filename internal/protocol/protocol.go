@@ -86,8 +86,8 @@ type ProtocolHandler struct {
 // NewProtocolHandler creates a new protocol handler.
 func NewProtocolHandler() *ProtocolHandler {
 	return &ProtocolHandler{
-		// Minecraft Bedrock 1.21.x protocol version
-		CurrentProtocolVersion: 712,
+		// Minecraft Bedrock 26.66 protocol version (1.26.60 family)
+		CurrentProtocolVersion: 2225,
 	}
 }
 
