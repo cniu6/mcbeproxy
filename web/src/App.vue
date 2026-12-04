@@ -3,6 +3,35 @@
     <n-global-style />
     <n-message-provider>
       <n-dialog-provider>
+        <!-- 未登录访问后台时由 api.js 的 401 事件弹出，遮罩层不可关闭 -->
+        <n-modal
+          v-model:show="showLoginModal"
+          preset="card"
+          size="small"
+          title="登录管理面板"
+          :mask-closable="false"
+          :close-on-esc="false"
+          :bordered="false"
+          style="width: min(420px, 92vw)"
+        >
+          <n-space vertical :size="12">
+            <n-alert v-if="authError" type="error" size="small">{{ authError }}</n-alert>
+            <n-alert v-else type="info" size="small">
+              当前管理面板已设置密码，请输入密码后继续。
+            </n-alert>
+            <n-input
+              v-model:value="loginPassword"
+              type="password"
+              show-password-on="click"
+              placeholder="请输入管理密码"
+              :input-props="{ autocomplete: 'current-password' }"
+              @keyup.enter="submitLogin"
+            />
+            <n-space justify="end">
+              <n-button type="primary" :loading="loginSubmitting" @click="submitLogin">登录</n-button>
+            </n-space>
+          </n-space>
+        </n-modal>
         <n-layout style="min-height: 100vh">
           <!-- TopBar for mobile -->
           <n-layout-header v-if="isMobile" bordered style="height: 54px; padding: 0 14px; display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 20;">
@@ -73,8 +102,8 @@
 
 <script setup>
 import { ref, h, onMounted, onUnmounted, computed, defineAsyncComponent } from 'vue'
-import { darkTheme } from 'naive-ui'
-import { api } from './api'
+import { darkTheme, useMessage } from 'naive-ui'
+import { api, validateApiKey, getApiKey, setApiKey, AUTH_REQUIRED_EVENT } from './api'
 import { HomeOutline, ServerOutline, PeopleOutline, BanOutline, CheckmarkCircleOutline, TimeOutline, SettingsOutline, DocumentTextOutline, GitNetworkOutline, MenuOutline, BugOutline, SwapHorizontalOutline, GlobeOutline } from '@vicons/ionicons5'
 import { NIcon } from 'naive-ui'
 
@@ -117,6 +146,47 @@ const searchKey = ref(0)
 const siderCollapsed = ref(false)
 const showMobileMenu = ref(false)
 const windowWidth = ref(window.innerWidth)
+const message = useMessage()
+
+// 登录模态框状态：任何受保护 API 返回 401 都会打开，输入密码即尝试验证并保存。
+const showLoginModal = ref(false)
+const loginPassword = ref('')
+const loginSubmitting = ref(false)
+const authError = ref('')
+
+const openLogin = () => {
+  showLoginModal.value = true
+  authError.value = ''
+}
+
+const submitLogin = async () => {
+  const password = loginPassword.value
+  if (!password) {
+    authError.value = '请输入密码'
+    return
+  }
+  loginSubmitting.value = true
+  authError.value = ''
+  try {
+    // 用一个受保护的只读接口校验密码：服务端验证 X-API-Key 后才返回 200。
+    const valid = await validateApiKey(password, '/api/auth/check?strict=1')
+    if (!valid) {
+      authError.value = '密码错误，请重试'
+      setApiKey('')
+      return
+    }
+    setApiKey(password)
+    message.success('登录成功')
+    showLoginModal.value = false
+    loginPassword.value = ''
+    // 重新加载当前页面，让此前被 401 打断的数据请求重新发起。
+    window.location.reload()
+  } catch (err) {
+    authError.value = '网络错误：' + (err.message || err)
+  } finally {
+    loginSubmitting.value = false
+  }
+}
 
 const isMobile = computed(() => windowWidth.value < 768)
 
@@ -285,6 +355,7 @@ onMounted(() => {
   window.addEventListener('navigate', handleNavigate)
   window.addEventListener('resize', handleResize)
   window.addEventListener('hashchange', handleHashChange)
+  window.addEventListener(AUTH_REQUIRED_EVENT, openLogin)
   const parsed = parseHash()
   navigateTo(parsed.page, parsed.search, parsed.highlight, true)
   if (!window.location.hash) {
@@ -293,11 +364,16 @@ onMounted(() => {
   api('/api/public/version').then(res => {
     if (res && res.success && res.data) versionInfo.value = res.data
   }).catch(() => {})
+  // 进入后台即检查凭据：服务端设了密码且浏览器没有有效凭据时立即弹登录框。
+  validateApiKey(getApiKey(), '/api/auth/check').then(ok => {
+    if (!ok) openLogin()
+  }).catch(() => {})
 })
 
 onUnmounted(() => {
   window.removeEventListener('navigate', handleNavigate)
   window.removeEventListener('resize', handleResize)
   window.removeEventListener('hashchange', handleHashChange)
+  window.removeEventListener(AUTH_REQUIRED_EVENT, openLogin)
 })
 </script>

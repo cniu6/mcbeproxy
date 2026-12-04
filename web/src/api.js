@@ -23,6 +23,24 @@ export function hasApiKey() {
   return !!localStorage.getItem(API_KEY_STORAGE_KEY)
 }
 
+// 服务端要求登录（API Key/密码）时广播，由 App.vue 弹出登录模态框。
+export const AUTH_REQUIRED_EVENT = 'mcpe-auth-required'
+
+function dispatchAuthRequiredIfUnauthorized(url, response) {
+  if (response.status === 401) {
+    window.dispatchEvent(new CustomEvent(AUTH_REQUIRED_EVENT, { detail: { url } }))
+  }
+  return response
+}
+
+// 用调用方显式传入的密码校验，不读取/修改本地存储；401 不会触发登录弹窗
+// （调用方自己决定如何提示），避免校验失败时反复弹出同一个模态框。
+export async function validateApiKey(apiKey, url = '/api/auth/check') {
+  const headers = apiKey ? { 'X-API-Key': apiKey } : {}
+  const response = await fetch(BASE_URL + url, { method: 'GET', headers })
+  return response.status === 200
+}
+
 export function apiFetch(url, options = {}) {
   const apiKey = getApiKey()
   const headers = { ...(options.headers || {}) }
@@ -32,7 +50,7 @@ export function apiFetch(url, options = {}) {
   return fetch(BASE_URL + url, {
     ...options,
     headers
-  })
+  }).then(response => dispatchAuthRequiredIfUnauthorized(url, response))
 }
 
 export async function api(url, method = 'GET', body = null) {

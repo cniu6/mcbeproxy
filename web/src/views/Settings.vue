@@ -103,8 +103,14 @@
             </n-form-item>
           </n-gi>
           <n-gi>
-            <n-form-item label="API 密钥">
-              <n-input size="small" v-model:value="config.api_key" type="password" show-password-on="click" placeholder="留空不验证" />
+            <n-form-item label="管理密码">
+              <n-input-group>
+                <n-input size="small" v-model:value="config.api_key" type="password" show-password-on="click" placeholder="留空表示未设置" />
+                <n-button size="small" type="primary" :loading="savingPassword" @click="savePassword">保存密码</n-button>
+              </n-input-group>
+              <template #feedback>
+                <n-text depth="3">{{ config.api_key_configured ? '已设置密码；留空后点“保存密码”可清除。' : '未设置密码，后台无需登录。' }}</n-text>
+              </template>
             </n-form-item>
           </n-gi>
           <n-gi>
@@ -360,6 +366,28 @@ const updateEntryPath = async () => {
   }
 }
 
+// 管理密码（config.json api_key）单独保存，立即生效，无需重启。
+const savingPassword = ref(false)
+const savePassword = async () => {
+  savingPassword.value = true
+  try {
+    const res = await api('/api/config', 'PUT', { api_key: config.api_key || '' })
+    if (res.success) {
+      message.success(config.api_key ? '管理密码已设置，下次进入后台需登录' : '管理密码已清除')
+      config.api_key_configured = !!config.api_key
+      // 同步浏览器本地凭据：清除密码时清掉旧的 key，设置密码时保存刚输入的密码，
+      // 这样当前浏览器不会立刻被自己设的密码挡在门外。
+      setApiKey(config.api_key || '')
+    } else {
+      message.error(res.msg || res.error || '保存失败')
+    }
+  } catch (err) {
+    message.error('保存密码失败: ' + (err.message || err))
+  } finally {
+    savingPassword.value = false
+  }
+}
+
 const aclSettings = reactive({
   server_id: '', // 空字符串表示全局设置
   blacklist_enabled: true,
@@ -374,6 +402,7 @@ const config = reactive({
   api_port: 8080,
   api_entry_path: '/mcpe-admin',
   api_key: '',
+  api_key_configured: false,
   database_path: 'data.db',
   max_session_records: 100,
   max_access_log_records: 100,
@@ -485,7 +514,10 @@ const saveConfigAndRestart = async () => {
     message.error('最长保留周期必须大于等于 1 天')
     return
   }
-  const res = await api('/api/config', 'PUT', { ...config })
+  // api_key 有独立的“保存密码”按钮，不能随整表配置保存：
+  // 服务端 GET 不返回密码，这里的表单值始终为空，一并提交会误清密码。
+  const { api_key: _ignoredKey, ...configPayload } = config
+  const res = await api('/api/config', 'PUT', configPayload)
   if (res.success) {
     message.success('配置已保存')
     // 等待几秒后刷新页面

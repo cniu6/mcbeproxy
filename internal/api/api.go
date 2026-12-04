@@ -292,6 +292,17 @@ func (a *APIServer) setupRoutes() {
 		// Apply authentication middleware
 		api.Use(a.authMiddleware())
 
+		// 供前端判断登录状态。登录弹窗用 ?strict=1 校验用户输入的密码：
+		// 空密码一律拒绝；非空则复用 authMiddleware 的判定（服务端未设密码时
+		// 任何非空值都能通过，但此时根本不会弹登录框）。
+		api.GET("/auth/check", func(c *gin.Context) {
+			if c.Query("strict") == "1" && strings.TrimSpace(c.GetHeader("X-API-Key")) == "" {
+				respondError(c, http.StatusUnauthorized, "需要 API Key", "")
+				return
+			}
+			respondSuccess(c, gin.H{"authenticated": true})
+		})
+
 		// Prometheus metrics endpoint (moved to /api/metrics)
 		api.GET("/metrics", a.getMetrics)
 
@@ -1725,6 +1736,8 @@ func (a *APIServer) getConfig(c *gin.Context) {
 	configDTO := map[string]interface{}{
 		"api_port":                                              a.globalConfig.APIPort,
 		"api_entry_path":                                        a.globalConfig.APIEntryPath,
+		// 只暴露是否已设置管理密码；绝不把密钥本身发给前端。
+		"api_key_configured":                                    a.globalConfig.APIKey != "",
 		"database_path":                                         a.globalConfig.DatabasePath,
 		"log_dir":                                               a.globalConfig.LogDir,
 		"log_retention_days":                                    a.globalConfig.LogRetentionDays,
@@ -1767,6 +1780,9 @@ func (a *APIServer) updateConfig(c *gin.Context) {
 	var req struct {
 		APIPort                                       config.APIListen `json:"api_port"`
 		APIEntryPath                                  string           `json:"api_entry_path"`
+		// 管理面板密码（config.json 的 api_key）。特意用指针：
+		// 不传 = 不改；传空字符串 = 清除密码；传非空 = 设置新密码。
+		APIKey                                        *string          `json:"api_key"`
 		LogDir                                        string           `json:"log_dir"`
 		LogRetentionDays                              int              `json:"log_retention_days"`
 		LogMaxSizeMB                                  int              `json:"log_max_size_mb"`
@@ -1806,6 +1822,9 @@ func (a *APIServer) updateConfig(c *gin.Context) {
 	}
 	if req.APIEntryPath != "" {
 		nextConfig.APIEntryPath = req.APIEntryPath
+	}
+	if req.APIKey != nil {
+		nextConfig.APIKey = strings.TrimSpace(*req.APIKey)
 	}
 	if req.LogDir != "" {
 		nextConfig.LogDir = req.LogDir
