@@ -118,8 +118,8 @@ echo.
 set "SUCCESS_COUNT=0"
 set "FAIL_COUNT=0"
 
-@REM :: Windows
-@REM call :build_target windows amd64 .exe
+:: Windows
+call :build_target windows amd64 .exe
 
 :: Linux
 call :build_target linux amd64
@@ -155,10 +155,20 @@ for %%F in ("%BUILD_DIR%\*") do (
     echo   %%~nxF
 )
 
+if not "!FAIL_COUNT!"=="0" goto :build_failed
+
 endlocal
-pause
+if not defined NO_PAUSE pause
 popd
 exit /b 0
+
+:build_failed
+echo.
+echo [ERROR] One or more build targets failed.
+endlocal
+if not defined NO_PAUSE pause
+popd
+exit /b 1
 
 :: 编译函数
 :build_target
