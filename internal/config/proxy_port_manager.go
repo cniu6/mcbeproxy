@@ -103,17 +103,10 @@ func (m *ProxyPortConfigManager) saveToFile() error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal proxy port config: %w", err)
 	}
-	perm := os.FileMode(0644)
-	for _, cfg := range ports {
-		if cfg != nil && cfg.Type == ProxyPortTypeHTTPS && ProxyPortTLSMode(cfg.TLS) == ProxyPortTLSModePEM && strings.TrimSpace(cfg.TLS.KeyPEM) != "" {
-			// Inline private keys are intentionally stored in this JSON file. Keep
-			// the file owner-readable only on POSIX; Windows ACLs remain the
-			// authoritative protection mechanism there.
-			perm = 0600
-			break
-		}
-	}
-	if err := atomicWriteFile(m.configPath, data, perm); err != nil {
+	// proxy_ports.json can hold credentials (per-user secrets, inline TLS keys).
+	// Keep it owner-readable only on POSIX; Windows ACLs remain the
+	// authoritative protection mechanism there.
+	if err := atomicWriteFile(m.configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write proxy port config file: %w", err)
 	}
 	return nil
@@ -307,7 +300,7 @@ func (m *ProxyPortConfigManager) Watch(ctx context.Context) error {
 	m.watcherMu.Unlock()
 
 	if _, err := os.Stat(m.configPath); os.IsNotExist(err) {
-		if err := atomicWriteFile(m.configPath, []byte("[]"), 0644); err != nil {
+		if err := atomicWriteFile(m.configPath, []byte("[]"), 0600); err != nil {
 			watcher.Close()
 			return fmt.Errorf("failed to create config file: %w", err)
 		}

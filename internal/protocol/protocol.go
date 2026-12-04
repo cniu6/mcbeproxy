@@ -236,7 +236,7 @@ func readLimitedDecompressed(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	if int64(buf.Len()) > maxDecompressedGamePacketSize {
-		 return nil, fmt.Errorf("decompressed packet exceeds %d bytes", maxDecompressedGamePacketSize)
+		return nil, fmt.Errorf("decompressed packet exceeds %d bytes", maxDecompressedGamePacketSize)
 	}
 	return buf.Bytes(), nil
 }
@@ -903,51 +903,4 @@ func extractJWTAt(data string, start int) string {
 func isBase64URLChar(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
 		(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '=' || c == '+'
-}
-
-// findJWTInData looks for JWT token patterns in the data.
-func findJWTInData(data string) string {
-	// JWT format: xxxxx.yyyyy.zzzzz (base64url encoded parts)
-	// Look for patterns that look like JWT
-	parts := strings.Split(data, ".")
-	for i := 0; i < len(parts)-2; i++ {
-		// Check if this could be a JWT (3 consecutive base64-like parts)
-		part1 := parts[i]
-		part2 := parts[i+1]
-		part3 := parts[i+2]
-
-		// Find the start of part1 (look for beginning of base64)
-		start := strings.LastIndexAny(part1, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\"[{")
-		if start >= 0 && start < len(part1)-1 {
-			part1 = part1[start+1:]
-		}
-
-		// Find the end of part3 (look for end of base64)
-		end := strings.IndexAny(part3, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\"]}")
-		if end > 0 {
-			part3 = part3[:end]
-		}
-
-		// Check if parts look like base64
-		if isBase64Like(part1) && isBase64Like(part2) && len(part1) > 10 && len(part2) > 10 {
-			jwt := part1 + "." + part2 + "." + part3
-			return jwt
-		}
-	}
-	return ""
-}
-
-// isBase64Like checks if a string looks like base64 encoded data.
-func isBase64Like(s string) bool {
-	if len(s) < 4 {
-		return false
-	}
-	for _, c := range s {
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-			(c >= '0' && c <= '9') || c == '+' || c == '/' ||
-			c == '-' || c == '_' || c == '=') {
-			return false
-		}
-	}
-	return true
 }

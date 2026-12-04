@@ -125,6 +125,53 @@ func lanIPv4(t *testing.T) netip.Addr {
 	return ip
 }
 
+// netherNetRelayPortAttempts bounds port reselection: Windows can refuse the
+// TCP twin bind on a port UDP just took (WSAEACCES), so helpers retry.
+const netherNetRelayPortAttempts = 20
+
+// udpTwinAddr returns host:port for an ephemeral UDP port whose TCP twin
+// also binds on host — each failed attempt closes both sockets and retries.
+func udpTwinAddr(t *testing.T, host string) string {
+	t.Helper()
+	ip := net.ParseIP(host)
+	for attempt := 0; attempt < netherNetRelayPortAttempts; attempt++ {
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+		if err != nil {
+			t.Fatalf("udp listen %s: %v", host, err)
+		}
+		port := udp.LocalAddr().(*net.UDPAddr).Port
+		tcp, err := net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(port)))
+		_ = udp.Close()
+		if err == nil {
+			_ = tcp.Close()
+			return net.JoinHostPort(host, strconv.Itoa(port))
+		}
+	}
+	t.Fatalf("no UDP port with bindable TCP twin on %s after %d attempts", host, netherNetRelayPortAttempts)
+	return ""
+}
+
+// newRelayOnTwinPort builds a relay on a fresh ephemeral UDP port, retrying
+// the UDP+TCP twin bind when Windows refuses it (see udpTwinAddr).
+func newRelayOnTwinPort(t *testing.T, newRelay func(*net.UDPConn) (*netherNetRelay, error)) (*netherNetRelay, *net.UDPConn) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < netherNetRelayPortAttempts; attempt++ {
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatalf("udp listen: %v", err)
+		}
+		r, err := newRelay(udp)
+		if err == nil {
+			return r, udp
+		}
+		lastErr = err
+		_ = udp.Close()
+	}
+	t.Fatalf("nethernet relay bind failed after %d attempts: %v", netherNetRelayPortAttempts, lastErr)
+	return nil, nil
+}
+
 // TestNetherNetRelay_EndToEnd runs a real go-nethernet server behind a
 // automatic plain_udp/raw_udp listener and dials it with a real
 // go-nethernet client through the proxy: signaling over the TCP twin of the
@@ -167,7 +214,7 @@ func testNetherNetRelayEndToEnd(t *testing.T, mode string, signalingHosts ...str
 		ID:          "nethernet-relay-e2e",
 		Target:      "127.0.0.1",
 		Port:        sigLn.Addr().(*net.TCPAddr).Port,
-		ListenAddr:  "0.0.0.0:0",
+		ListenAddr:  udpTwinAddr(t, "0.0.0.0"),
 		IdleTimeout: 300}
 	var p relayHost
 	var clientIdentity *nethernet.Identity
@@ -182,7 +229,7 @@ func testNetherNetRelayEndToEnd(t *testing.T, mode string, signalingHosts ...str
 		if err != nil {
 			t.Fatal(err)
 		}
-		clientIdentity, err = nethernet.GenerateServerIdentity(key, "local-interop")
+		clientIdentity, err = nethernet.ServerIdentity(key, "local-interop")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +341,7 @@ func TestNetherNetRelay_SilentUpstreamDoesNotDelayClient(t *testing.T) {
 	}()
 
 	cfg := &config.ServerConfig{ID: "nethernet-relay-silent", Target: "127.0.0.1", Port: silent.Addr().(*net.TCPAddr).Port,
-		ListenAddr: "127.0.0.1:0", IdleTimeout: 300}
+		ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300}
 	p := NewPlainUDPProxy(cfg.ID, cfg)
 	if err := p.Start(); err != nil {
 		t.Fatalf("start proxy: %v", err)
@@ -327,7 +374,7 @@ func TestNetherNetRelay_ProbeFailsWithoutUpstream(t *testing.T) {
 	dead.Close()
 
 	cfg := &config.ServerConfig{ID: "nethernet-relay-probe", Target: "127.0.0.1", Port: deadPort,
-		ListenAddr: "127.0.0.1:0", IdleTimeout: 300}
+		ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300}
 	p := NewPlainUDPProxy(cfg.ID, cfg)
 	if err := p.Start(); err != nil {
 		t.Fatalf("start proxy: %v", err)

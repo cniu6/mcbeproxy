@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +23,6 @@ import (
 	"mcpeserverproxy/internal/session"
 
 	"github.com/golang-jwt/jwt/v4"
-	"github.com/golang/snappy"
-	"github.com/klauspost/compress/flate"
 	"github.com/sandertv/go-raknet"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
@@ -470,6 +467,7 @@ func (p *PassthroughProxy) Listen(ctx context.Context) error {
 
 	// Start a goroutine to accept connections
 	go func() {
+		var retry acceptRetryState
 		backoff := 10 * time.Millisecond
 		const maxBackoff = 1 * time.Second
 
@@ -500,16 +498,17 @@ func (p *PassthroughProxy) Listen(ctx context.Context) error {
 				case errChan <- err:
 				default:
 				}
-				// If it's a timeout/temporary error, just retry with backoff.
-				if ne, ok := err.(net.Error); ok && (ne.Timeout() || ne.Temporary()) {
-					time.Sleep(backoff)
-					continue
+				if log, _ := retry.fail(time.Now()); log {
+					logger.Warn("PassthroughProxy: accept failed for %s, retrying in %v: %v", p.listener.Addr(), backoff, err)
 				}
-				time.Sleep(backoff)
+				if !sleepAcceptRetry(ctx, backoff) {
+					return
+				}
 				continue
 			}
 
 			// Reset backoff after a successful accept.
+			retry.succeed()
 			backoff = 10 * time.Millisecond
 
 			select {
@@ -991,111 +990,6 @@ func (p *PassthroughProxy) handleConnection(ctx context.Context, clientConn *rak
 	}
 }
 
-// modifyLoginProtocolVersion modifies the protocol version in a Login packet.
-// Login packet format: 0xfe + compression_id(1 byte) + compressed_data
-// Decompressed format: packet_length(varuint) + packet_id(varuint) + protocol_version(int32 BE) + ...
-func (p *PassthroughProxy) modifyLoginProtocolVersion(data []byte, newVersion int32) ([]byte, error) {
-	if len(data) < 3 {
-		return nil, fmt.Errorf("packet too short: %d bytes", len(data))
-	}
-
-	// Check for packet header (0xfe)
-	if data[0] != packetHeader {
-		return nil, fmt.Errorf("missing packet header")
-	}
-
-	compressionID := data[1]
-	compressedData := data[2:]
-
-	// Decompress
-	var decompressed []byte
-	var err error
-	switch compressionID {
-	case 0x00: // Flate
-		decompressed, err = p.decompressFlate(compressedData)
-	case 0x01: // Snappy
-		decompressed, err = p.decompressSnappy(compressedData)
-	default:
-		return nil, fmt.Errorf("unknown compression: 0x%x", compressionID)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("decompress: %w", err)
-	}
-
-	// Parse and modify
-	buf := bytes.NewBuffer(decompressed)
-
-	// Read packet length
-	var packetLen uint32
-	if err := readVaruint32(buf, &packetLen); err != nil {
-		return nil, fmt.Errorf("read packet length: %w", err)
-	}
-
-	// Read packet ID
-	var packetID uint32
-	if err := readVaruint32(buf, &packetID); err != nil {
-		return nil, fmt.Errorf("read packet ID: %w", err)
-	}
-
-	// Verify it's a Login packet (0x01)
-	if packetID&0x3FF != 0x01 {
-		return nil, fmt.Errorf("not a login packet: 0x%x", packetID)
-	}
-
-	// Read original protocol version
-	var originalVersion int32
-	if err := binary.Read(buf, binary.BigEndian, &originalVersion); err != nil {
-		return nil, fmt.Errorf("read protocol version: %w", err)
-	}
-
-	logger.Info("Modifying protocol version: %d -> %d", originalVersion, newVersion)
-
-	// Rebuild the packet with new version
-	// Calculate positions
-	headerLen := len(decompressed) - int(packetLen) // varuint length prefix
-	packetIDLen := varuintLen(packetID)
-
-	// Find the position of protocol version in decompressed data
-	versionOffset := headerLen + packetIDLen
-
-	// Create modified decompressed data
-	modifiedDecompressed := make([]byte, len(decompressed))
-	copy(modifiedDecompressed, decompressed)
-
-	// Write new version (big endian int32)
-	binary.BigEndian.PutUint32(modifiedDecompressed[versionOffset:versionOffset+4], uint32(newVersion))
-
-	// Recompress
-	var recompressed []byte
-	switch compressionID {
-	case 0x00: // Flate
-		recompressed, err = p.compressFlate(modifiedDecompressed)
-	case 0x01: // Snappy
-		recompressed = snappy.Encode(nil, modifiedDecompressed)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("recompress: %w", err)
-	}
-
-	// Build final packet
-	result := make([]byte, 2+len(recompressed))
-	result[0] = packetHeader
-	result[1] = compressionID
-	copy(result[2:], recompressed)
-
-	return result, nil
-}
-
-// varuintLen returns the length of a varuint32 encoding
-func varuintLen(x uint32) int {
-	n := 1
-	for x >= 0x80 {
-		x >>= 7
-		n++
-	}
-	return n
-}
-
 // parseLoginPacket parses a login packet to extract player information.
 // The login packet is compressed and contains JWT tokens with player identity.
 // Format: 0xfe + compression_id(1 byte) + compressed_data
@@ -1390,13 +1284,6 @@ func (p *PassthroughProxy) extractIdentityFromClientDataToken(token string) (dis
 	return
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // identityClaims holds JWT claims for player identity.
 type identityClaims struct {
 	jwt.RegisteredClaims
@@ -1636,16 +1523,6 @@ func (p *PassthroughProxy) logRemoteNetworkSettings(data []byte, clientAddr stri
 	}
 }
 
-// sendPlayStatus sends a PlayStatus packet to the client.
-func (p *PassthroughProxy) sendPlayStatus(conn *raknet.Conn, status int32) {
-	pk := &packet.PlayStatus{
-		Status: status,
-	}
-	if err := p.sendPacket(conn, pk, packet.FlateCompression); err != nil {
-		logger.Debug("Failed to send play status packet: %v", err)
-	}
-}
-
 // sendPacketUncompressed sends a packet without compression (used before compression is enabled).
 func (p *PassthroughProxy) sendPacketUncompressed(conn *raknet.Conn, pk packet.Packet) error {
 	// Step 1: Encode the packet using gophertunnel's protocol writer
@@ -1717,22 +1594,6 @@ func compressionFromGamePacket(data []byte) packet.Compression {
 	default:
 		return packet.FlateCompression
 	}
-}
-
-// compressFlate compresses data using flate/zlib compression.
-func (p *PassthroughProxy) compressFlate(data []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := flate.NewWriter(&buf, 6)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := w.Write(data); err != nil {
-		return nil, err
-	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }
 
 // writeVaruint32 writes a variable-length uint32.

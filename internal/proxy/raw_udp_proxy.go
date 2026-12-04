@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"mcpeserverproxy/internal/config"
 	"mcpeserverproxy/internal/db"
@@ -165,7 +166,6 @@ type splitPacketBuffer struct {
 	datagramSeqs map[uint32]struct{}
 	received     int
 	totalBytes   int
-	totalLen     int
 	createdAt    time.Time // For cleanup of incomplete splits
 }
 
@@ -260,6 +260,9 @@ type rawUDPClientInfo struct {
 	loginParsed            atomic.Bool                   // Whether Login was successfully parsed
 	loginParseDone         atomic.Bool                   // Whether best-effort Login parsing should stop
 	loginParseAttempts     atomic.Int64                  // Complete game-packet parse attempts
+	loginParseFailReason   atomic.Value                  // string: why best-effort Login parsing stopped
+	openConnAt             atomic.Int64                  // unix nano of first OpenConnectionRequest seen; 0 = not a fresh handshake
+	aclUnobservedWarned    atomic.Bool                   // blacklist-only unobserved-login WARN already emitted for this client
 	sessionCreated         atomic.Bool                   // Whether a SessionManager entry exists for this client
 	sessionKey             string                        // Client address key used by SessionManager
 	splitPackets           map[uint16]*splitPacketBuffer // splitID -> buffer for reassembly
@@ -360,11 +363,11 @@ type rawUDPLoginJob struct {
 	clientAddr *net.UDPAddr
 }
 
-// rawUDPLoginJobQueueSize bounds each shard's backlog. A full shard falls
-// back to processing synchronously on the hot loop (see
-// dispatchLoginPhasePacket), so this only needs to absorb short join bursts,
-// not sustain an unbounded backlog.
-const rawUDPLoginJobQueueSize = 32
+// rawUDPLoginJobQueueSize bounds each shard's backlog. A full shard drops
+// the datagram (RakNet retransmits it), so this only needs to absorb short
+// join bursts, not sustain an unbounded backlog — and the shared receive
+// loop never blocks or runs ACL work inline (see dispatchLoginPhasePacket).
+const rawUDPLoginJobQueueSize = 256
 
 // rawUDPLoginWorkerCount returns how many login-parse shard workers run per
 // RawUDPProxy instance. Packets from the same client always land on the same
@@ -422,25 +425,17 @@ func (p *RawUDPProxy) startRawUDPLoginWorkers() *sync.WaitGroup {
 }
 
 // dispatchLoginPhasePacket routes a pre-login packet to its client's shard
-// worker so Login/ACL parsing runs off the hot loop. If the shard is full
-// (should be rare — 32 slots, each job normally finishes in well under a
-// millisecond) it falls back to processing synchronously right here, so the
-// hot loop never silently drops a login/ACL-relevant packet and never blocks
-// waiting for queue space. If workers were never started (e.g. a test calls
-// helpers directly without Listen()), it also falls back to synchronous
-// processing.
+// worker so Login/ACL parsing runs off the hot loop. If workers were never
+// started (e.g. a test calls helpers directly without Listen()), it falls
+// back to synchronous processing.
 //
 // Ordering caveat: packets for the same client always hash to the same
 // shard (rawUDPLoginShardIndex), so under normal load they're processed by
-// that one worker strictly in arrival order. But if the shard is currently
-// full, THIS call jumps straight to processLoginPhasePacket on the caller's
-// own goroutine — ahead of whatever is still sitting in the (now full)
-// shard channel for the same or other clients. A real MC login handshake
-// is only a handful of packets, far under the 32-slot buffer, so this can't
-// happen in practice; it's only reachable via a pathological burst (e.g. a
-// client spamming dozens of pre-login packets while its shard is jammed by
-// another client's slow ACL check). See
-// TestRawUDPLoginWorkers_ShardOverflowCanReorderSyncFallback.
+// that one worker strictly in arrival order. If the shard channel is full
+// the packet is DROPPED instead of blocking the shared receive loop or
+// running ACL work inline: RakNet is reliable, so a datagram that was
+// neither forwarded nor ACKed is retransmitted by the client, and a stalled
+// login simply retries. Drops are counted and rate-limited logged.
 func (p *RawUDPProxy) dispatchLoginPhasePacket(clientInfo *rawUDPClientInfo, packet []byte, clientAddr *net.UDPAddr) {
 	if len(p.loginJobChans) == 0 {
 		p.processLoginPhasePacket(clientInfo, packet, clientAddr)
@@ -450,7 +445,12 @@ func (p *RawUDPProxy) dispatchLoginPhasePacket(clientInfo *rawUDPClientInfo, pac
 	select {
 	case p.loginJobChans[idx] <- &rawUDPLoginJob{clientInfo: clientInfo, packet: packet, clientAddr: clientAddr}:
 	default:
-		p.processLoginPhasePacket(clientInfo, packet, clientAddr)
+		putRawUDPBuffer(packet)
+		drops := p.loginJobQueueDrops.Add(1)
+		now := time.Now().UnixNano()
+		if last := p.lastLoginJobQueueFullLog.Load(); now-last >= int64(5*time.Second) && p.lastLoginJobQueueFullLog.CompareAndSwap(last, now) {
+			logger.Warn("RawUDP login worker queue full, dropped %d packets: server=%s client=%s", drops, p.serverID, clientAddr.String())
+		}
 	}
 }
 
@@ -984,29 +984,6 @@ func (c *rawUDPClientInfo) cleanupStaleSplitPackets() {
 	}
 }
 
-// addSplitPacket adds a split packet buffer, enforcing limits
-// Must be called with c.mu held
-func (c *rawUDPClientInfo) addSplitPacket(splitID uint16, buf *splitPacketBuffer) bool {
-	c.initSplitPackets()
-	// Clean up stale buffers first
-	c.cleanupStaleSplitPackets()
-	// Check limit
-	if len(c.splitPackets) >= MaxSplitPacketsPerClient {
-		// Remove oldest buffer to make room
-		var oldestID uint16
-		var oldestTime time.Time
-		for id, b := range c.splitPackets {
-			if oldestTime.IsZero() || b.createdAt.Before(oldestTime) {
-				oldestID = id
-				oldestTime = b.createdAt
-			}
-		}
-		delete(c.splitPackets, oldestID)
-	}
-	c.splitPackets[splitID] = buf
-	return true
-}
-
 func (c *rawUDPClientInfo) consumePendingACKSeqs() []uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1024,15 +1001,9 @@ func (c *rawUDPClientInfo) clearPendingACKSeqs() {
 	c.mu.Unlock()
 }
 
-// IPBanDuration is how long an IP stays banned after being kicked
-const IPBanDuration = 5 * time.Minute
-
 // bannedIPInfo stores information about a banned IP
 type bannedIPInfo struct {
-	playerName string
-	reason     string
-	bannedAt   time.Time
-	expiresAt  time.Time
+	expiresAt time.Time
 }
 
 // RawUDPProxy implements a raw UDP forwarding proxy.
@@ -1050,6 +1021,7 @@ type RawUDPProxy struct {
 	transportChanging atomic.Bool
 	identityVerifier  netherNetIdentityVerifier
 	nnRelay           atomic.Pointer[netherNetRelay] // 自动NetherNet媒体与RakNet共用监听；TCP入口启动失败时为nil
+	linkStallWake     atomic.Pointer[chan struct{}]  // 非阻塞唤醒link-stall采样协程的空闲->活跃切换
 	nnRelayRecovery   netherNetRelayRecovery         // bounded retries for a missing TCP signaling twin
 	targets           atomic.Pointer[rawUDPTargets]  // resolved target, swapped by UpdateConfig
 	clients           sync.Map                       // map[string]*rawUDPClientInfo (clientAddr.String() -> info)
@@ -1091,6 +1063,14 @@ type RawUDPProxy struct {
 	// 数据库查询慢）拖慢同服务器所有其它玩家的包收发。只在 Listen() 里赋值一次，
 	// 之后只被同一个热循环 goroutine 读取，不需要额外加锁。
 	loginJobChans []chan *rawUDPLoginJob
+
+	// loginJobQueueDrops 统计分片队列已满被丢弃的登录阶段数据报数量；
+	// lastLoginJobQueueFullLog 给对应告警限频（5s 一条）。
+	loginJobQueueDrops       atomic.Int64
+	lastLoginJobQueueFullLog atomic.Int64
+	// lastACLUnobservedWarnAt 给「ACL 未能观测到登录」的黑名单-only 告警按
+	// server 限频（60s 一条）。
+	lastACLUnobservedWarnAt atomic.Int64
 }
 
 // ACLManager interface for access control
@@ -1120,6 +1100,237 @@ func (p *RawUDPProxy) getResolvedACLSettings(serverID string) *db.ACLSettings {
 	defaults := db.DefaultACLSettings()
 	defaults.ServerID = serverID
 	return defaults
+}
+
+// aclDecision is the outcome of one ACL evaluation for a player name. The
+// RakNet login path and the automatic NetherNet offer gate share it so both
+// enforce identical blacklist/whitelist semantics.
+type aclDecision struct {
+	Allowed bool
+	Kind    string // "", "blacklist", "whitelist", "acl"
+	Reason  string // unformatted reason text (ban reason / resolved deny reason)
+	Message string // full player-facing kick text
+	DBErr   error
+}
+
+// evaluateACL decides whether playerName may join serverID under settings.
+// settings == nil is treated as blacklist-enabled, matching the historical
+// login-path gate. Database errors are logged via logger.LogACLCheckError
+// and reported in DBErr; they never change the allow/deny outcome.
+func evaluateACL(mgr ACLManager, settings *db.ACLSettings, serverID, playerName string) aclDecision {
+	decision := aclDecision{Allowed: true}
+	if mgr == nil {
+		return decision
+	}
+
+	// First check if player is blacklisted
+	isBlacklisted, blacklistEntry := mgr.IsBlacklisted(playerName, serverID)
+	if isBlacklisted && blacklistEntry != nil {
+		// 始终使用 ACL 设置中的 default_ban_message，忽略黑名单条目的自定义原因
+		var reason string
+		if settings != nil && settings.BlacklistEnabled && settings.DefaultMessage != "" {
+			reason = settings.DefaultMessage
+		} else {
+			reason = blacklistEntry.Reason
+		}
+		if settings == nil || settings.BlacklistEnabled {
+			// Format blacklist message - 换行显示玩家名字
+			formattedReason := fmt.Sprintf("§c黑名单用户\n§7玩家名字：%s\n§7原因：%s", playerName, reason)
+			logger.Info("Player %s blocked by blacklist (serverID=%s): %s", playerName, serverID, reason)
+			return aclDecision{Allowed: false, Kind: "blacklist", Reason: reason, Message: formattedReason}
+		}
+	}
+
+	// Check access (includes whitelist check)
+	allowed, reason, dbErr := mgr.CheckAccessWithError(playerName, serverID)
+
+	// Log database errors if any
+	if dbErr != nil {
+		logger.LogACLCheckError(playerName, serverID, dbErr)
+	}
+
+	if allowed {
+		logger.Info("Player %s passed ACL check (serverID=%s)", playerName, serverID)
+		return aclDecision{Allowed: true, DBErr: dbErr}
+	}
+
+	decision.Allowed = false
+	decision.DBErr = dbErr
+	if settings != nil && settings.WhitelistEnabled {
+		decision.Kind = "whitelist"
+		// 白名单拒绝：CheckAccessWithError 返回的 reason 已经是 WhitelistMessage
+		// 如果为空则从 ACL 设置获取
+		if reason == "" {
+			if settings.WhitelistMessage != "" {
+				reason = settings.WhitelistMessage
+			} else {
+				reason = "你不在白名单中"
+			}
+		}
+		// 添加玩家名字（始终添加，即使 reason 不为空）
+		// 使用与黑名单相同的格式，换行显示玩家名字
+		if playerName == "" {
+			playerName = "未知玩家"
+		}
+		decision.Message = fmt.Sprintf("§c%s\n§7玩家名: %s", reason, playerName)
+		logger.Info("Whitelist denial - message: %s, playerName: %s", decision.Message, playerName)
+	} else {
+		decision.Kind = "acl"
+		// Fallback to original reason
+		if reason == "" {
+			reason = "访问被拒绝"
+		}
+		decision.Message = "§c" + reason
+		logger.Info("Player %s blocked by ACL (serverID=%s): %s", playerName, serverID, reason)
+	}
+	decision.Reason = reason
+	return decision
+}
+
+// rawUDPUnverifiedAction is the fail-closed ACL decision for a fresh client
+// whose Login packet was never observed.
+type rawUDPUnverifiedAction int
+
+const (
+	rawUDPUnverifiedNone rawUDPUnverifiedAction = iota
+	rawUDPUnverifiedReject
+	rawUDPUnverifiedWarn
+)
+
+// rawUDPUnverifiedLoginAction reports what to do with a fresh client whose
+// Login was never parsed: reject under a whitelist (identity unprovable),
+// warn once under blacklist-only (an unprovable ban must not lock everyone
+// out if the login format changes), or nothing. Mid-session clients
+// (openConnAt == 0) always get rawUDPUnverifiedNone — they keep the
+// historical fail-open behavior.
+func (p *RawUDPProxy) rawUDPUnverifiedLoginAction(clientInfo *rawUDPClientInfo) rawUDPUnverifiedAction {
+	if clientInfo == nil || clientInfo.kicked.Load() || clientInfo.loginParsed.Load() {
+		return rawUDPUnverifiedNone
+	}
+	openConnAt := clientInfo.openConnAt.Load()
+	if openConnAt == 0 {
+		return rawUDPUnverifiedNone
+	}
+	// loginParseDone && !loginParsed means parsing stopped unsuccessfully
+	// (login_not_found / budget_exhausted / unknown_compression).
+	due := clientInfo.loginParseDone.Load()
+	if !due && time.Since(time.Unix(0, openConnAt)) <= RawUDPLoginParseWindow {
+		return rawUDPUnverifiedNone
+	}
+	if p.aclManager == nil {
+		return rawUDPUnverifiedNone
+	}
+	var serverID string
+	if cfg := p.conf(); cfg != nil {
+		serverID = cfg.GetACLServerID()
+	}
+	settings := p.getResolvedACLSettings(serverID)
+	if settings != nil && settings.WhitelistEnabled {
+		return rawUDPUnverifiedReject
+	}
+	if settings == nil || settings.BlacklistEnabled {
+		return rawUDPUnverifiedWarn
+	}
+	return rawUDPUnverifiedNone
+}
+
+func (p *RawUDPProxy) rawUDPMaybeRejectUnverifiedLogin(clientInfo *rawUDPClientInfo) {
+	switch p.rawUDPUnverifiedLoginAction(clientInfo) {
+	case rawUDPUnverifiedReject:
+		p.rawUDPRejectUnverifiedLogin(clientInfo)
+	case rawUDPUnverifiedWarn:
+		p.rawUDPWarnUnobservedLogin(clientInfo)
+	}
+}
+
+// rawUDPRejectUnverifiedLogin kicks a fresh client exactly like a whitelist
+// denial: same disconnect mechanism, same session status, a fixed
+// player-facing text.
+func (p *RawUDPProxy) rawUDPRejectUnverifiedLogin(clientInfo *rawUDPClientInfo) {
+	if clientInfo.kicked.Load() {
+		return
+	}
+	const message = "§c无法验证玩家身份\n§7请重新连接后再试"
+	if sess, ok := p.sessionMgr.Get(clientInfo.sessionKey); ok && sess != nil {
+		sess.SetDisconnectStatus("whitelist", message)
+	}
+	p.sendDisconnectToClient(clientInfo, message)
+	var serverID string
+	if cfg := p.conf(); cfg != nil {
+		serverID = cfg.GetACLServerID()
+	}
+	logger.Warn("RawUDP ACL rejected fresh client whose login could not be verified: client=%s server=%s reason=%s",
+		clientInfo.clientAddr.String(), serverID, rawUDPLoginFailReason(clientInfo))
+}
+
+// rawUDPWarnUnobservedLogin logs once per client (and at most once per 60s
+// per server) that the blacklist could not be applied because the Login was
+// never observed.
+func (p *RawUDPProxy) rawUDPWarnUnobservedLogin(clientInfo *rawUDPClientInfo) {
+	if clientInfo == nil || !clientInfo.aclUnobservedWarned.CompareAndSwap(false, true) {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := p.lastACLUnobservedWarnAt.Load()
+	if now-last < int64(time.Minute) {
+		return
+	}
+	if !p.lastACLUnobservedWarnAt.CompareAndSwap(last, now) {
+		return
+	}
+	var serverID string
+	if cfg := p.conf(); cfg != nil {
+		serverID = cfg.GetACLServerID()
+	}
+	logger.Warn("ACL could not observe the login (blacklist not applied): client=%s server=%s reason=%s",
+		clientInfo.clientAddr.String(), serverID, rawUDPLoginFailReason(clientInfo))
+}
+
+func rawUDPLoginFailReason(clientInfo *rawUDPClientInfo) string {
+	if clientInfo == nil {
+		return ""
+	}
+	if v := clientInfo.loginParseFailReason.Load(); v != nil {
+		if reason, ok := v.(string); ok && reason != "" {
+			return reason
+		}
+	}
+	return "login_parse_window"
+}
+
+// netherNetACLCheck is the automatic NetherNet relay's offer-time ACL gate,
+// mirroring the RakNet login ACL. A verified signaling identity is evaluated
+// like a parsed Login; a whitelist requires a verified identity, while
+// blacklist-only cannot judge unverified identities and lets them through
+// (they fall back to RakNet ACL if the client supports it).
+func (p *RawUDPProxy) netherNetACLCheck(identity netherNetIdentityObservation) (bool, string) {
+	if p.aclManager == nil {
+		return true, ""
+	}
+	var serverID string
+	if cfg := p.conf(); cfg != nil {
+		serverID = cfg.GetACLServerID()
+	}
+	settings := p.getResolvedACLSettings(serverID)
+	if settings != nil && !settings.BlacklistEnabled && !settings.WhitelistEnabled {
+		return true, ""
+	}
+	verified := identity.Status == "verified_signaling" && identity.DisplayName != ""
+	if !verified {
+		if settings != nil && settings.WhitelistEnabled {
+			return false, fmt.Sprintf("whitelist: signaling identity not verified (%s)", identity.ReasonCode)
+		}
+		return true, ""
+	}
+	decision := evaluateACL(p.aclManager, settings, serverID, identity.DisplayName)
+	if decision.Allowed {
+		return true, ""
+	}
+	reason := decision.Reason
+	if reason == "" {
+		reason = decision.Kind
+	}
+	return false, reason
 }
 
 func (p *RawUDPProxy) refreshTargetAddrs() error {
@@ -1282,7 +1493,7 @@ func (p *RawUDPProxy) UpdateConfig(cfg *config.ServerConfig) {
 	// A tcp_udp listener owns the TCP socket on the shared port; never try to
 	// bind a second signaling listener there. Raw UDP auto mode keeps its relay.
 	if netherNetRelayAllowed(cfg) {
-		syncNetherNetRelayWithRecovery(&p.nnRelay, p.serverID, p.conf, p.outboundMgr, p.listener, p.closed.Load, &p.nnRelayRecovery, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr})
+		syncNetherNetRelayWithRecovery(&p.nnRelay, p.serverID, p.conf, p.outboundMgr, p.listener, p.closed.Load, &p.nnRelayRecovery, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr, p.netherNetACLCheck, p.signalLinkStallWake})
 	} else {
 		p.nnRelayRecovery.disable()
 	}
@@ -1324,7 +1535,7 @@ func (p *RawUDPProxy) Start() error {
 	// Raw UDP auto mode starts the automatic NetherNet relay on the TCP twin;
 	// tcp_udp hands the TCP port to PlainTCPProxy and must not start a twin.
 	if netherNetRelayAllowed(p.conf()) {
-		r := startNetherNetRelay(p.serverID, p.conf, p.outboundMgr, listener, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr})
+		r := startNetherNetRelay(p.serverID, p.conf, p.outboundMgr, listener, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr, p.netherNetACLCheck, p.signalLinkStallWake})
 		p.nnRelay.Store(r)
 		if r == nil && !p.closed.Load() {
 			p.nnRelayRecovery.failed(time.Now())
@@ -1365,42 +1576,6 @@ func (p *RawUDPProxy) Start() error {
 	}
 
 	return nil
-}
-
-// extractIP extracts the IP address without port from an address string
-func extractIP(addr string) string {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return addr // Return as-is if can't parse
-	}
-	return host
-}
-
-// banIP adds an IP to the temporary ban list
-func (p *RawUDPProxy) banIP(ip, playerName, reason string) {
-	now := time.Now()
-	banInfo := &bannedIPInfo{
-		playerName: playerName,
-		reason:     reason,
-		bannedAt:   now,
-		expiresAt:  now.Add(IPBanDuration),
-	}
-	p.bannedIPs.Store(ip, banInfo)
-	logger.Info("IP %s banned for %v (player: %s, reason: %s)", ip, IPBanDuration, playerName, reason)
-}
-
-// isIPBanned checks if an IP is currently banned
-// Returns (banned, playerName, reason)
-func (p *RawUDPProxy) isIPBanned(ip string) (bool, string, string) {
-	if val, ok := p.bannedIPs.Load(ip); ok {
-		banInfo := val.(*bannedIPInfo)
-		if time.Now().Before(banInfo.expiresAt) {
-			return true, banInfo.playerName, banInfo.reason
-		}
-		// Ban expired, remove it
-		p.bannedIPs.Delete(ip)
-	}
-	return false, "", ""
 }
 
 // cleanupExpiredBans removes expired IP bans
@@ -1567,6 +1742,14 @@ func (p *RawUDPProxy) Listen(ctx context.Context) error {
 			clientInfo.packetsUp.Add(1)
 			clientInfo.packetCount.Add(1)
 			clientInfo.upLeg.observe(buffer[:n])
+
+			// 首个 OpenConnectionRequest 记录握手起点：ACL 对「新鲜握手但
+			// Login 始终无法解析」的客户端 fail-closed（见
+			// rawUDPUnverifiedLoginAction）。会话中途的客户端地址不会再发
+			// OCR，openConnAt 保持 0，维持 fail-open。
+			if n > 0 && (buffer[0] == raknetOpenConnectionReq1 || buffer[0] == raknetOpenConnectionReq2) {
+				clientInfo.openConnAt.CompareAndSwap(0, now)
+			}
 
 			// A reliable RakNet frame means the UDP connection has reached the
 			// established data phase. Create the session before Login parsing so
@@ -1820,6 +2003,7 @@ func (p *RawUDPProxy) getOrCreateClientKeyed(clientAddr *net.UDPAddr, clientKey 
 
 	// Store client
 	p.clients.Store(clientKey, clientInfo)
+	p.signalLinkStallWake()
 
 	// Start per-client forwarding goroutines.
 	p.wg.Add(2)
@@ -1876,6 +2060,7 @@ func (p *RawUDPProxy) createPendingClientAndDialAsync(clientKey string, clientAd
 	// once the dial completes instead of being silently dropped.
 	placeholder.pendingPackets = append(placeholder.pendingPackets, append([]byte(nil), incoming...))
 	p.clients.Store(clientKey, placeholder)
+	p.signalLinkStallWake()
 
 	p.wg.Add(1)
 	go func() {
@@ -3043,7 +3228,7 @@ func (p *RawUDPProxy) RecoverMissingNetherNetRelay() {
 	if !p.nnRelayRecovery.claimDue(time.Now()) {
 		return
 	}
-	syncNetherNetRelayWithRecovery(&p.nnRelay, p.serverID, p.conf, p.outboundMgr, p.listener, p.closed.Load, &p.nnRelayRecovery, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr})
+	syncNetherNetRelayWithRecovery(&p.nnRelay, p.serverID, p.conf, p.outboundMgr, p.listener, p.closed.Load, &p.nnRelayRecovery, netherNetRelayDependencies{p.identityVerifier, p.sessionMgr, p.netherNetACLCheck, p.signalLinkStallWake})
 }
 
 // Stop stops the proxy and closes all connections.
@@ -3301,14 +3486,28 @@ func (p *RawUDPProxy) finishLoginParse(clientInfo *rawUDPClientInfo, reason stri
 		return
 	}
 	if clientInfo.loginParseDone.CompareAndSwap(false, true) && reason != "" {
+		clientInfo.loginParseFailReason.Store(reason)
 		logger.Debug("RawUDP: stopped best-effort Login parsing client=%s reason=%s attempts=%d age=%s",
 			clientInfo.clientAddr.String(), reason, clientInfo.loginParseAttempts.Load(), rawUDPLoginParseAge(clientInfo).Round(time.Millisecond))
 	}
+	// 解析以失败告终（login_not_found / budget_exhausted / unknown_compression）
+	// 且客户端是新鲜握手时，白名单 fail-closed 在这里立即生效；此后该客户端
+	// 的包不再进入 handlePacketWithLoginCheck。
+	p.rawUDPMaybeRejectUnverifiedLogin(clientInfo)
 }
 
 func (p *RawUDPProxy) handlePacketWithLoginCheck(data []byte, clientInfo *rawUDPClientInfo) bool {
 	if len(data) == 0 || clientInfo == nil {
 		return true
+	}
+
+	// 新鲜握手但 Login 始终无法验证时白名单 fail-closed（每个到达的包都检查；
+	// 只跑在登录分片 worker 上，不在共享热循环里碰 ACL 数据库）。
+	if !clientInfo.loginParsed.Load() {
+		p.rawUDPMaybeRejectUnverifiedLogin(clientInfo)
+		if clientInfo.kicked.Load() {
+			return false
+		}
 	}
 
 	// Login parsing is best-effort in raw_udp. Keep trying during the short
@@ -3390,78 +3589,20 @@ func (p *RawUDPProxy) handlePacketWithLoginCheck(data []byte, clientInfo *rawUDP
 		settings := p.getResolvedACLSettings(aclServerID)
 		logger.Info("RawUDP ACL check: player=%s, serverID=%s", playerName, aclServerID)
 
-		// First check if player is blacklisted
-		isBlacklisted, blacklistEntry := p.aclManager.IsBlacklisted(playerName, aclServerID)
-		if isBlacklisted && blacklistEntry != nil {
-			// 始终使用 ACL 设置中的 default_ban_message，忽略黑名单条目的自定义原因
-			var reason string
-			if settings != nil && settings.BlacklistEnabled && settings.DefaultMessage != "" {
-				reason = settings.DefaultMessage
-			} else {
-				reason = blacklistEntry.Reason
-			}
-			if settings == nil || settings.BlacklistEnabled {
-				// Format blacklist message - 换行显示玩家名字
-				formattedReason := fmt.Sprintf("§c黑名单用户\n§7玩家名字：%s\n§7原因：%s", playerName, reason)
-				logger.Info("Player %s blocked by blacklist (serverID=%s): %s", playerName, aclServerID, reason)
-				// Set disconnect status on session for history tracking
-				if sess != nil {
-					sess.SetDisconnectStatus("blacklist", reason)
-				}
-				p.ackInterceptedClientDatagram(clientInfo, data)
-				p.sendDisconnectToClient(clientInfo, formattedReason)
-				return false // Player kicked
-			}
-		}
-
-		// Check access (includes whitelist check)
-		allowed, reason, dbErr := p.aclManager.CheckAccessWithError(playerName, aclServerID)
-
-		// Log database errors if any
-		if dbErr != nil {
-			logger.LogACLCheckError(playerName, aclServerID, dbErr)
-		}
-
-		if !allowed {
-			// Check if this is a whitelist denial
-			var formattedReason string
-			if settings != nil && settings.WhitelistEnabled {
-				// 白名单拒绝：CheckAccessWithError 返回的 reason 已经是 WhitelistMessage
-				// 如果为空则从 ACL 设置获取
-				if reason == "" {
-					if settings.WhitelistMessage != "" {
-						reason = settings.WhitelistMessage
-					} else {
-						reason = "你不在白名单中"
-					}
-				}
-				// 添加玩家名字（始终添加，即使 reason 不为空）
-				// 使用与黑名单相同的格式，换行显示玩家名字
-				if playerName == "" {
-					playerName = "未知玩家"
-				}
-				formattedReason = fmt.Sprintf("§c%s\n§7玩家名: %s", reason, playerName)
-				logger.Info("Whitelist denial - message: %s, playerName: %s", formattedReason, playerName)
-			} else {
-				// Fallback to original reason
-				if reason == "" {
-					reason = "访问被拒绝"
-				}
-				formattedReason = "§c" + reason
-				logger.Info("Player %s blocked by ACL (serverID=%s): %s", playerName, aclServerID, reason)
-			}
-
+		decision := evaluateACL(p.aclManager, settings, aclServerID, playerName)
+		if !decision.Allowed {
 			// Set disconnect status on session for history tracking
 			if sess != nil {
-				sess.SetDisconnectStatus("whitelist", formattedReason)
+				if decision.Kind == "blacklist" {
+					sess.SetDisconnectStatus("blacklist", decision.Reason)
+				} else {
+					sess.SetDisconnectStatus("whitelist", decision.Message)
+				}
 			}
-
 			p.ackInterceptedClientDatagram(clientInfo, data)
-			p.sendDisconnectToClient(clientInfo, formattedReason)
-
+			p.sendDisconnectToClient(clientInfo, decision.Message)
 			return false // Player kicked
 		}
-		logger.Info("Player %s passed ACL check (serverID=%s)", playerName, aclServerID)
 	} else {
 		logger.Warn("RawUDP: aclManager is nil, skipping ACL check for player %s", playerName)
 	}
@@ -3963,180 +4104,6 @@ func (p *RawUDPProxy) decodeGamePacketBatch(compressionID byte, data []byte) []b
 	return decompressed
 }
 
-// parseAndLogGamePacket parses and logs important game packets
-// Only logs critical packets like PlayStatus, Disconnect, StartGame
-func (p *RawUDPProxy) parseAndLogGamePacket(data []byte, clientInfo *rawUDPClientInfo) {
-	if len(data) < 3 {
-		return
-	}
-
-	// Check for game packet header
-	if data[0] != raknetGamePacketHeader {
-		return
-	}
-
-	compressionID := data[1]
-	compressedData := data[2:]
-
-	// Decompress
-	var decompressed []byte
-	var err error
-
-	switch compressionID {
-	case 0x00: // Flate
-		decompressed, err = p.decompressFlate(compressedData)
-	case 0x01: // Snappy
-		decompressed, err = decompressSnappyLimited(compressedData)
-	case 0xff: // No compression
-		decompressed = compressedData
-	default:
-		// Encrypted packet - can't parse
-		return
-	}
-
-	if err != nil {
-		return
-	}
-
-	// Parse batch format - only look at first packet to reduce overhead
-	buf := bytes.NewBuffer(decompressed)
-
-	var packetLen uint32
-	if err := p.readVaruint32(buf, &packetLen); err != nil {
-		return
-	}
-	if packetLen == 0 || packetLen > uint32(buf.Len()) {
-		return
-	}
-
-	packetData := buf.Next(int(packetLen))
-	if len(packetData) < 1 {
-		return
-	}
-
-	// Parse packet ID
-	packetBuf := bytes.NewBuffer(packetData)
-	var packetID uint32
-	if err := p.readVaruint32(packetBuf, &packetID); err != nil {
-		return
-	}
-
-	packetID = packetID & 0x3FF
-	clientAddr := clientInfo.clientAddr.String()
-
-	// Only log critical packets
-	switch packetID {
-	case 0x02: // PlayStatus
-		p.logPlayStatus(packetBuf, clientAddr)
-	case 0x03: // ServerToClientHandshake
-		logger.Info("[server->client] %s: ServerToClientHandshake (encryption starting)", clientAddr)
-	case 0x05: // Disconnect
-		p.logDisconnect(packetBuf, clientAddr)
-	case 0x0b: // StartGame
-		logger.Info("[server->client] %s: StartGame (player entering world)", clientAddr)
-	}
-}
-
-// logPlayStatus logs PlayStatus packet
-func (p *RawUDPProxy) logPlayStatus(buf *bytes.Buffer, clientAddr string) {
-	if buf.Len() < 4 {
-		return
-	}
-
-	statusBytes := buf.Next(4)
-	status := int32(statusBytes[0])<<24 | int32(statusBytes[1])<<16 | int32(statusBytes[2])<<8 | int32(statusBytes[3])
-
-	statusNames := map[int32]string{
-		0: "LoginSuccess",
-		1: "LoginFailedClient (客户端版本过旧)",
-		2: "LoginFailedServer (服务器版本过旧)",
-		3: "PlayerSpawn",
-		4: "LoginFailedInvalidTenant",
-		5: "LoginFailedVanillaEdu",
-		6: "LoginFailedEduVanilla",
-		7: "LoginFailedServerFull (服务器已满)",
-		8: "LoginFailedEditorVanilla",
-		9: "LoginFailedVanillaEditor",
-	}
-
-	statusStr := statusNames[status]
-	if statusStr == "" {
-		statusStr = fmt.Sprintf("Unknown(%d)", status)
-	}
-
-	logger.Info("[server->client] %s: PlayStatus = %s", clientAddr, statusStr)
-}
-
-// logDisconnect logs Disconnect packet
-func (p *RawUDPProxy) logDisconnect(buf *bytes.Buffer, clientAddr string) {
-	// Read reason code
-	var reason uint32
-	if err := p.readVaruint32(buf, &reason); err != nil {
-		logger.Info("[server->client] %s: Disconnect (failed to read reason)", clientAddr)
-		return
-	}
-
-	// Read hide screen flag
-	hideScreen, err := buf.ReadByte()
-	if err != nil {
-		logger.Info("[server->client] %s: Disconnect reason=%d", clientAddr, reason)
-		return
-	}
-
-	if hideScreen != 0 {
-		logger.Info("[server->client] %s: Disconnect reason=%d (screen hidden)", clientAddr, reason)
-		return
-	}
-
-	// Read message
-	var msgLen uint32
-	if err := p.readVaruint32(buf, &msgLen); err != nil || msgLen == 0 || msgLen > uint32(buf.Len()) {
-		logger.Info("[server->client] %s: Disconnect reason=%d", clientAddr, reason)
-		return
-	}
-
-	message := string(buf.Next(int(msgLen)))
-	logger.Info("[server->client] %s: Disconnect reason=%d, message=%s", clientAddr, reason, message)
-}
-
-// logTextPacket logs Text packet
-func (p *RawUDPProxy) logTextPacket(buf *bytes.Buffer, clientAddr string) {
-	if buf.Len() < 1 {
-		return
-	}
-
-	textType, _ := buf.ReadByte()
-	typeNames := []string{"Raw", "Chat", "Translation", "Popup", "JukeboxPopup", "Tip", "System", "Whisper", "Announcement"}
-
-	typeName := "Unknown"
-	if int(textType) < len(typeNames) {
-		typeName = typeNames[textType]
-	}
-
-	// Skip needs translation flag
-	buf.ReadByte()
-
-	// Skip source name for certain types
-	if textType == 1 || textType == 7 || textType == 8 {
-		var sourceLen uint32
-		if err := p.readVaruint32(buf, &sourceLen); err == nil && sourceLen <= uint32(buf.Len()) {
-			buf.Next(int(sourceLen))
-		}
-	}
-
-	// Read message
-	var msgLen uint32
-	if err := p.readVaruint32(buf, &msgLen); err != nil || msgLen == 0 || msgLen > uint32(buf.Len()) {
-		return
-	}
-
-	message := string(buf.Next(int(msgLen)))
-	if len(message) > 100 {
-		message = message[:100] + "..."
-	}
-	logger.Info("[server->client] %s: Text type=%s, message=%s", clientAddr, typeName, message)
-}
-
 // decompressFlate decompresses flate data
 func (p *RawUDPProxy) decompressFlate(data []byte) ([]byte, error) {
 	return decompressFlateLimited(data)
@@ -4445,6 +4412,40 @@ func (p *RawUDPProxy) sendPlayStatusFailurePacket(clientInfo *rawUDPClientInfo, 
 	p.sendEncodedGamePacketVariants(clientInfo, packetBuf.Bytes(), legacyPacket, "play status", options)
 }
 
+// titlePacketName mirrors the deprecated strings.Title word-boundary rule for
+// the ASCII packet names used in log messages.
+func titlePacketName(s string) string {
+	prev := ' '
+	return strings.Map(func(r rune) rune {
+		if isPacketNameSeparator(prev) {
+			prev = r
+			return unicode.ToTitle(r)
+		}
+		prev = r
+		return r
+	}, s)
+}
+
+func isPacketNameSeparator(r rune) bool {
+	if r <= 0x7F {
+		switch {
+		case '0' <= r && r <= '9':
+			return false
+		case 'a' <= r && r <= 'z':
+			return false
+		case 'A' <= r && r <= 'Z':
+			return false
+		case r == '_':
+			return false
+		}
+		return true
+	}
+	if unicode.IsLetter(r) || unicode.IsDigit(r) {
+		return false
+	}
+	return unicode.IsSpace(r)
+}
+
 func (p *RawUDPProxy) sendEncodedGamePacketVariants(clientInfo *rawUDPClientInfo, packetPayload, legacyPacket []byte, packetName string, options rawUDPPacketVariantOptions) {
 	if len(packetPayload) == 0 {
 		return
@@ -4475,7 +4476,7 @@ func (p *RawUDPProxy) sendEncodedGamePacketVariants(clientInfo *rawUDPClientInfo
 		return
 	}
 	if len(gamePacket) > 8191 {
-		logger.Warn("%s packet too large (%d bytes), not sending", strings.Title(packetName), len(gamePacket))
+		logger.Warn("%s packet too large (%d bytes), not sending", titlePacketName(packetName), len(gamePacket))
 		return
 	}
 
@@ -4643,15 +4644,6 @@ func (p *RawUDPProxy) sendRakNetDisconnect(clientInfo *rawUDPClientInfo) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-// writeVaruint32 writes a variable-length uint32
-func (p *RawUDPProxy) writeVaruint32(w *bytes.Buffer, x uint32) {
-	for x >= 0x80 {
-		w.WriteByte(byte(x&0x7f) | 0x80)
-		x >>= 7
-	}
-	w.WriteByte(byte(x))
 }
 
 // ============================================================================

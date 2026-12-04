@@ -613,19 +613,39 @@ func (l *proxyPortListener) Stop() {
 
 func (l *proxyPortListener) acceptLoop() {
 	defer l.wg.Done()
+	var retry acceptRetryState
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := l.listener.Accept()
 		if err != nil {
 			if l.ctx != nil && l.ctx.Err() != nil {
 				return
 			}
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
-				time.Sleep(50 * time.Millisecond)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if !sleepAcceptRetry(l.ctx, 50*time.Millisecond) {
+					return
+				}
 				continue
 			}
-			logger.Debug("ProxyPort: accept error (%s): %v", l.cfg.ListenAddr, err)
-			return
+			log, giveUp := retry.fail(time.Now())
+			if log {
+				logger.Warn("ProxyPort: accept failed for %s, retrying in %v: %v", l.cfg.ListenAddr, backoff, err)
+			}
+			if giveUp {
+				return
+			}
+			if !sleepAcceptRetry(l.ctx, backoff) {
+				return
+			}
+			backoff = min(backoff*2, time.Second)
+			continue
 		}
+		retry.succeed()
+		backoff = 5 * time.Millisecond
 
 		l.wg.Add(1)
 		go func(c net.Conn) {
@@ -990,13 +1010,6 @@ func readSocks5RequestEx(reader *bufio.Reader) (byte, string, error) {
 	}
 	port := int(portBuf[0])<<8 | int(portBuf[1])
 	return cmd, net.JoinHostPort(host, fmt.Sprintf("%d", port)), nil
-}
-
-// readSocks5Request reads a SOCKS5 CONNECT request and returns the target address.
-// Kept for backward compatibility.
-func readSocks5Request(reader *bufio.Reader) (string, error) {
-	_, target, err := readSocks5RequestEx(reader)
-	return target, err
 }
 
 func writeSocks5Reply(conn net.Conn, rep byte) {
@@ -1535,19 +1548,6 @@ func (r *sharedUDPRelay) identityFor(clientKey, ipKey string) *proxyPortIdentity
 	return r.idents[ipKey]
 }
 
-// unregisterClientIP decrements the reference count for a TCP control
-// connection's remote IP. When the count reaches zero (no more active TCP
-// control connections from that IP), the IP is removed from the active set.
-//
-// Upstream connections are NOT closed here. Previously, this function closed
-// all upstreams matching the IP, but that caused a race condition: when a
-// client rapidly reconnected (e.g. after cache eviction), the old connection's
-// cleanup would close the new connection's upstreams. Stale upstreams are now
-// cleaned up by the idle sweeper (30s ticker, 2min timeout) instead.
-func (r *sharedUDPRelay) unregisterClientIP(ip net.IP) {
-	r.unregisterClient(ip, 0)
-}
-
 func (r *sharedUDPRelay) unregisterClient(ip net.IP, port int) {
 	r.activeIPsMu.Lock()
 	r.activeIPs[ip.String()]--
@@ -1559,15 +1559,6 @@ func (r *sharedUDPRelay) unregisterClient(ip net.IP, port int) {
 		delete(r.idents, ip.String())
 	}
 	r.activeIPsMu.Unlock()
-}
-
-// isClientIPActive checks whether a UDP datagram from the given IP should be
-// accepted (i.e., there is an active TCP control connection from that IP).
-func (r *sharedUDPRelay) isClientIPActive(ip net.IP) bool {
-	r.activeIPsMu.Lock()
-	_, ok := r.activeIPs[ip.String()]
-	r.activeIPsMu.Unlock()
-	return ok
 }
 
 // hasRecentActivity checks whether any upstream connection from the given
@@ -1676,12 +1667,6 @@ func appendSocks5UDPResponseHeader(dst []byte, addr net.Addr) ([]byte, bool) {
 	dst = append(dst, host...)
 	dst = append(dst, byte(port>>8), byte(port))
 	return dst, true
-}
-
-// dialUDPUpstream creates an upstream UDP connection for the given destination
-// using the port's own route.
-func (l *proxyPortListener) dialUDPUpstream(destAddr string) (net.PacketConn, error) {
-	return l.dialUDPFor(l.authTable().anonymous(), destAddr)
 }
 
 // dialUDPFor dials destAddr with the identity's route and the global rules.

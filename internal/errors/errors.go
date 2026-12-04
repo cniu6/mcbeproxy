@@ -47,7 +47,7 @@ type ProxyError struct {
 }
 
 func (e *ProxyError) Error() string {
-	if e.Context != nil && len(e.Context) > 0 {
+	if len(e.Context) > 0 {
 		return fmt.Sprintf("%s: %v (context: %v)", e.Op, e.Err, e.Context)
 	}
 	return fmt.Sprintf("%s: %v", e.Op, e.Err)

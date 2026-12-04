@@ -42,18 +42,6 @@ func genSSMethod() gopter.Gen {
 	return gen.OneConstOf(methods[0], methods[1], methods[2], methods[3], methods[4], methods[5])
 }
 
-// genProtocolType generates valid protocol types
-func genProtocolType() gopter.Gen {
-	return gen.OneConstOf(
-		ProtocolShadowsocks,
-		ProtocolVMess,
-		ProtocolTrojan,
-		ProtocolVLESS,
-		ProtocolHysteria2,
-		ProtocolAnyTLS,
-	)
-}
-
 // genValidShadowsocksOutbound generates valid Shadowsocks ProxyOutbound configurations
 func genValidShadowsocksOutbound() gopter.Gen {
 	return gopter.CombineGens(

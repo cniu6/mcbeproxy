@@ -1533,27 +1533,6 @@ func (m *mockServerConfigUpdater) GetServer(serverID string) (*config.ServerConf
 	return &copy, true
 }
 
-// genServerConfig generates a valid ServerConfig
-func genServerConfig() gopter.Gen {
-	return gopter.CombineGens(
-		genNonEmptyString(), // id
-		genNonEmptyString(), // name
-		genNonEmptyString(), // target
-		genValidPort(),      // port
-		genNonEmptyString(), // listenAddr
-	).Map(func(values []any) *config.ServerConfig {
-		return &config.ServerConfig{
-			ID:         values[0].(string),
-			Name:       values[1].(string),
-			Target:     values[2].(string),
-			Port:       values[3].(int),
-			ListenAddr: ":" + fmt.Sprintf("%d", values[4].(int)),
-			Protocol:   "raknet",
-			Enabled:    true,
-		}
-	})
-}
-
 // **Feature: singbox-outbound-proxy, Property 3: Delete cascades to server configs**
 // **Validates: Requirements 1.4**
 //

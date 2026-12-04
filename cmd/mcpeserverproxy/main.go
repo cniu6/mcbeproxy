@@ -135,7 +135,7 @@ func main() {
 
 	// Log startup information (requirement 9.4)
 	logger.LogStartup(&logger.StartupConfig{
-		APIPort:             globalConfig.APIPort,
+		APIAddr:             globalConfig.APIPort.Addr(),
 		DatabasePath:        globalConfig.DatabasePath,
 		ServerCount:         configMgr.ServerCount(),
 		MaxSessionRecords:   globalConfig.MaxSessionRecords,
@@ -216,7 +216,7 @@ func main() {
 	}
 
 	// Start API server in a goroutine
-	apiAddr := fmt.Sprintf(":%d", globalConfig.APIPort)
+	apiAddr := globalConfig.APIPort.Addr()
 	go func() {
 		logger.Info("Starting API server on %s", apiAddr)
 		if err := apiServer.Start(apiAddr); err != nil {

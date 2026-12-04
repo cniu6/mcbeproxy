@@ -393,15 +393,6 @@ func (p *PlainUDPProxy) resolvedTargetAddr() (*net.UDPAddr, bool) {
 	return udpAddr, ok
 }
 
-// getOrCreateClient gets or creates a client connection. It always takes
-// ownership of buf/n (see call site in Listen()): depending on the outcome,
-// buf is either forwarded (enqueued to the client's async writer), buffered
-// on a still-pending client, or returned to the pool here on error. Dialing
-// uses p.context() (Start()/Stop()-owned), not any externally-passed ctx.
-func (p *PlainUDPProxy) getOrCreateClient(clientAddr *net.UDPAddr, buf *[]byte, n int) (*plainUDPClient, bool) {
-	return p.getOrCreateClientKeyed(clientAddr, clientAddr.String(), buf, n)
-}
-
 // getOrCreateClientKeyed is getOrCreateClient with the map key precomputed
 // (see udpAddrCache), so the hot receive loop does not format it per packet.
 func (p *PlainUDPProxy) getOrCreateClientKeyed(clientAddr *net.UDPAddr, clientKey string, buf *[]byte, n int) (*plainUDPClient, bool) {

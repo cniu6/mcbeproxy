@@ -65,7 +65,7 @@ func TestStandalonePlainUDPKeepsRelay(t *testing.T) {
 		ID:          "standalone-udp",
 		Target:      "127.0.0.1",
 		Port:        1,
-		ListenAddr:  "127.0.0.1:0",
+		ListenAddr:  udpTwinAddr(t, "127.0.0.1"),
 		Protocol:    "udp",
 		IdleTimeout: 300,
 	}
@@ -146,7 +146,7 @@ func TestRelayRecoveryDoesNotTouchHealthyRelay(t *testing.T) {
 
 	cfg := &config.ServerConfig{
 		ID: "healthy-relay", Protocol: "udp", Target: "127.0.0.1", Port: 1,
-		ListenAddr: "127.0.0.1:0", IdleTimeout: 300, NetherNetUpstream: upstream.URL,
+		ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300, NetherNetUpstream: upstream.URL,
 	}
 	p := NewPlainUDPProxy(cfg.ID, cfg)
 	if err := p.Start(); err != nil {

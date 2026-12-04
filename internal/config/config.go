@@ -311,6 +311,18 @@ func (c *UDPSpeederConfig) Validate() error {
 	if c.MTU < 0 {
 		return errors.New("udp_speeder.mtu cannot be negative")
 	}
+	if err := ValidateUDPSpeederBinaryPath(c.BinaryPath); err != nil {
+		return err
+	}
+	if err := validateUDPSpeederSecret("key", c.Key); err != nil {
+		return err
+	}
+	if err := validateUDPSpeederSecret("fec", c.FEC); err != nil {
+		return err
+	}
+	if err := validateUDPSpeederExtraArgs(c.ExtraArgs); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1402,7 +1414,7 @@ func (cm *ConfigManager) saveToFile() error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	if err := atomicWriteFile(cm.configPath, data, 0644); err != nil {
+	if err := atomicWriteFile(cm.configPath, data, 0600); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
 
@@ -1485,20 +1497,20 @@ func (cm *ConfigManager) ServerCount() int {
 
 // GlobalConfig represents the global application configuration.
 type GlobalConfig struct {
-	MaxSessionRecords   int    `json:"max_session_records"`
-	MaxAccessLogRecords int    `json:"max_access_log_records"`
-	APIPort             int    `json:"api_port"`
-	APIKey              string `json:"api_key"`        // Simple API key for dashboard access
-	APIEntryPath        string `json:"api_entry_path"` // Entry path for web UI (e.g. /mcpe-admin)
-	DatabasePath        string `json:"database_path"`
-	DebugMode           bool   `json:"debug_mode"`          // Enable debug logging
-	LogDir              string `json:"log_dir"`             // Directory for log files
-	LogRetentionDays    int    `json:"log_retention_days"`  // Days to keep log files
-	LogMaxSizeMB        int    `json:"log_max_size_mb"`     // Max size per log file in MB
-	AuthVerifyEnabled   bool   `json:"auth_verify_enabled"` // Enable external auth verification
-	AuthVerifyURL       string `json:"auth_verify_url"`     // External auth verification URL
-	AuthCacheMinutes    int    `json:"auth_cache_minutes"`  // Cache duration for auth results
-	ProxyPortsEnabled   bool   `json:"proxy_ports_enabled"` // Enable local proxy ports feature
+	MaxSessionRecords   int       `json:"max_session_records"`
+	MaxAccessLogRecords int       `json:"max_access_log_records"`
+	APIPort             APIListen `json:"api_port"`
+	APIKey              string    `json:"api_key"`        // Simple API key for dashboard access
+	APIEntryPath        string    `json:"api_entry_path"` // Entry path for web UI (e.g. /mcpe-admin)
+	DatabasePath        string    `json:"database_path"`
+	DebugMode           bool      `json:"debug_mode"`          // Enable debug logging
+	LogDir              string    `json:"log_dir"`             // Directory for log files
+	LogRetentionDays    int       `json:"log_retention_days"`  // Days to keep log files
+	LogMaxSizeMB        int       `json:"log_max_size_mb"`     // Max size per log file in MB
+	AuthVerifyEnabled   bool      `json:"auth_verify_enabled"` // Enable external auth verification
+	AuthVerifyURL       string    `json:"auth_verify_url"`     // External auth verification URL
+	AuthCacheMinutes    int       `json:"auth_cache_minutes"`  // Cache duration for auth results
+	ProxyPortsEnabled   bool      `json:"proxy_ports_enabled"` // Enable local proxy ports feature
 	// PassthroughIdleTimeout is the global idle timeout (seconds) for passthrough online sessions.
 	// 0 disables the override and falls back to per-server idle_timeout.
 	PassthroughIdleTimeout int `json:"passthrough_idle_timeout"`
@@ -1528,7 +1540,7 @@ func DefaultGlobalConfig() *GlobalConfig {
 	return &GlobalConfig{
 		MaxSessionRecords:                    100,
 		MaxAccessLogRecords:                  100,
-		APIPort:                              8080,
+		APIPort:                              APIListen{port: 8080},
 		APIKey:                               "",
 		APIEntryPath:                         "/mcpe-admin",
 		DatabasePath:                         "data.db",
@@ -1643,11 +1655,8 @@ func (gc *GlobalConfig) Save(path string) error {
 		return fmt.Errorf("failed to marshal global config: %w", err)
 	}
 
-	perm := os.FileMode(0644)
-	if gc.APIKey != "" {
-		perm = 0600
-	}
-	if err := atomicWriteFile(path, data, perm); err != nil {
+	// config.json can contain api_key and other secrets: owner-only on POSIX.
+	if err := atomicWriteFile(path, data, 0600); err != nil {
 		return fmt.Errorf("failed to write global config: %w", err)
 	}
 
@@ -1662,8 +1671,8 @@ func (gc *GlobalConfig) Validate() error {
 	if gc.MaxAccessLogRecords < 0 {
 		return errors.New("max_access_log_records cannot be negative")
 	}
-	if gc.APIPort < 0 || gc.APIPort > 65535 {
-		return fmt.Errorf("api_port must be between 0 and 65535, got %d", gc.APIPort)
+	if p := gc.APIPort.Port(); p < 0 || p > 65535 {
+		return fmt.Errorf("api_port must be between 0 and 65535, got %d", p)
 	}
 	if gc.PassthroughIdleTimeout < 0 {
 		return errors.New("passthrough_idle_timeout cannot be negative")
@@ -1843,7 +1852,7 @@ func (cm *ConfigManager) Watch(ctx context.Context) error {
 			cm.closeWatcher()
 			return fmt.Errorf("failed to create config dir: %w", err)
 		}
-		if err := writeFileAtomically(cm.configPath, []byte("[]"), 0644); err != nil {
+		if err := writeFileAtomically(cm.configPath, []byte("[]"), 0600); err != nil {
 			cm.closeWatcher()
 			return fmt.Errorf("failed to create config file: %w", err)
 		}

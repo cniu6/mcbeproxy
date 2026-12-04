@@ -575,11 +575,6 @@ func (p *RakNetProxy) handleConnection(ctx context.Context, clientConn *raknet.C
 	}
 }
 
-// forwardPackets forwards packets between two RakNet connections.
-func (p *RakNetProxy) forwardPackets(ctx context.Context, src, dst *raknet.Conn, sess *session.Session, isClientToRemote bool) {
-	p.forwardPacketsTracked(ctx, src, dst, sess, isClientToRemote, 0, nil)
-}
-
 // forwardPacketsTracked forwards packets between two RakNet connections with goroutine tracking.
 func (p *RakNetProxy) forwardPacketsTracked(ctx context.Context, src, dst *raknet.Conn, sess *session.Session, isClientToRemote bool, gid int64, st *rakConnStats) {
 	gm := monitor.GetGoroutineManager()

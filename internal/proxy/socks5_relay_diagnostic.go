@@ -25,8 +25,7 @@ func (e *socks5RelayTimeoutError) Error() string {
 func (e *socks5RelayTimeoutError) Unwrap() error { return e.err }
 func (e *socks5RelayTimeoutError) Timeout() bool { return true }
 func (e *socks5RelayTimeoutError) Temporary() bool {
-	var e2 net.Error
-	return errors.As(e.err, &e2) && e2.Temporary()
+	return true
 }
 
 func socks5RelayReadError(server M.Socksaddr, relay net.Addr, err error) error {

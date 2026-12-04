@@ -8,30 +8,33 @@ import (
 )
 
 type diagnosticJob struct {
-	message string
-	flushed chan struct{}
+	message  string
+	fileOnly bool // file-only records skip the console but keep queue order
+	flushed  chan struct{}
 }
 
 // 断线诊断与普通日志分离：单个后台写入者、有界队列，慢磁盘不能反压转发线程。
 // 队列满只保留最新溢出摘要；丢弃数会随下一条摘要报告，不假装日志无损。
+// fileOnly 记录与普通记录共用同一队列，保证日志文件内的写入顺序不被打乱。
 type diagnosticWriter struct {
 	jobs        chan diagnosticJob
-	latest      atomic.Pointer[string]
+	latest      atomic.Pointer[diagnosticJob]
 	overwritten atomic.Uint64
-	write       func(string)
+	write       func(diagnosticJob)
 }
 
-func newDiagnosticWriter(capacity int, write func(string)) *diagnosticWriter {
+func newDiagnosticWriter(capacity int, write func(diagnosticJob)) *diagnosticWriter {
 	d := &diagnosticWriter{jobs: make(chan diagnosticJob, capacity), write: write}
 	go d.run()
 	return d
 }
 
-func (d *diagnosticWriter) enqueue(message string) {
+func (d *diagnosticWriter) enqueue(message string, fileOnly bool) {
 	select {
-	case d.jobs <- diagnosticJob{message: message}:
+	case d.jobs <- diagnosticJob{message: message, fileOnly: fileOnly}:
 	default:
-		if previous := d.latest.Swap(&message); previous != nil {
+		job := diagnosticJob{message: message, fileOnly: fileOnly}
+		if previous := d.latest.Swap(&job); previous != nil {
 			d.overwritten.Add(1)
 		}
 	}
@@ -44,7 +47,7 @@ func formatDiagnosticDropped(n uint64) string {
 func (d *diagnosticWriter) drainLatest() {
 	if latest := d.latest.Swap(nil); latest != nil {
 		if n := d.overwritten.Swap(0); n > 0 {
-			d.write(formatDiagnosticDropped(n))
+			d.write(diagnosticJob{message: formatDiagnosticDropped(n)})
 		}
 		d.write(*latest)
 	}
@@ -57,7 +60,7 @@ func (d *diagnosticWriter) run() {
 			close(job.flushed)
 			continue
 		}
-		d.write(job.message)
+		d.write(job)
 		// 先保留已入队顺序，积压清空后输出最新溢出快照。
 		if len(d.jobs) == 0 {
 			d.drainLatest()
@@ -86,7 +89,15 @@ var diagnosticOnce sync.Once
 var diagnostics *diagnosticWriter
 
 func diagnosticSink() *diagnosticWriter {
-	diagnosticOnce.Do(func() { diagnostics = newDiagnosticWriter(128, func(message string) { Warn("%s", message) }) })
+	diagnosticOnce.Do(func() {
+		diagnostics = newDiagnosticWriter(128, func(job diagnosticJob) {
+			if job.fileOnly {
+				defaultLogger.logFileOnly(LevelWarn, "%s", job.message)
+			} else {
+				Warn("%s", job.message)
+			}
+		})
+	})
 	return diagnostics
 }
 
@@ -99,7 +110,17 @@ func Diagnostic(message string) {
 	if len(message) > DiagnosticMessageLimit {
 		message = message[:DiagnosticMessageLimit] + " [truncated]"
 	}
-	diagnosticSink().enqueue(message)
+	diagnosticSink().enqueue(message, false)
+}
+
+// DiagnosticFileOnly behaves like Diagnostic but writes to the log file only,
+// never the console. Same 16 KiB cap and truncation rules; shares the bounded
+// queue so file ordering with regular diagnostics is preserved.
+func DiagnosticFileOnly(message string) {
+	if len(message) > DiagnosticMessageLimit {
+		message = message[:DiagnosticMessageLimit] + " [truncated]"
+	}
+	diagnosticSink().enqueue(message, true)
 }
 
 // FlushDiagnostics 在关闭普通日志文件前等待已接收的诊断，超时返回false而不阻塞游戏流量。

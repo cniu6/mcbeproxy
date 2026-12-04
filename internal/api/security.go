@@ -87,10 +87,6 @@ func anyKeyConfigured(c *gin.Context) bool {
 	return getBoolContext(c, ctxAuthAnyKeyConfigured)
 }
 
-func isLocalFromContext(c *gin.Context) bool {
-	return getBoolContext(c, ctxAuthIsLocal)
-}
-
 func isAdminRequest(c *gin.Context) bool {
 	if getBoolContext(c, ctxAuthIsAdmin) {
 		return true
@@ -136,14 +132,6 @@ func validateHostForRequest(host string, allowPrivate bool) error {
 		}
 	}
 	return nil
-}
-
-func validateHostPortForRequest(address string, allowPrivate bool) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return errors.New("地址格式错误")
-	}
-	return validateHostForRequest(host, allowPrivate)
 }
 
 func resolvePingAddressForRequest(address string, allowPrivate bool) (string, error) {

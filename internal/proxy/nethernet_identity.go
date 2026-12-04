@@ -244,7 +244,10 @@ func parseNetherNetClaimKey(raw json.RawMessage) (*ecdsa.PublicKey, error) {
 		}
 	}
 	ec, ok := key.(*ecdsa.PublicKey)
-	if !ok || ec.Curve != elliptic.P384() || ec.X == nil || ec.Y == nil || !ec.Curve.IsOnCurve(ec.X, ec.Y) {
+	if !ok || ec.Curve != elliptic.P384() {
+		return nil, errors.New("cpk must be public P-384")
+	}
+	if _, err := ec.Bytes(); err != nil {
 		return nil, errors.New("cpk must be public P-384")
 	}
 	return ec, nil

@@ -12,10 +12,12 @@ import (
 
 // all: 前缀必须保留：Vite 会生成 assets/_plugin-vue_export-helper-*.js，
 // 普通 embed 模式会跳过以 _ 开头的文件，导致面板动态导入 404。
+//
 //go:embed all:dist
 var distFS embed.FS
 
 // 公开状态页是构建时内联好的单个 HTML 文件。
+//
 //go:embed all:status-dist
 var statusDistFS embed.FS
 
@@ -66,10 +68,6 @@ func (a *APIServer) dynamicDashboardHandler() gin.HandlerFunc {
 		// Return 404 for all other paths
 		c.String(http.StatusNotFound, "Not Found")
 	}
-}
-
-func (a *APIServer) serveDashboard(c *gin.Context) {
-	a.serveDashboardHTML(c)
 }
 
 func (a *APIServer) serveDashboardHTML(c *gin.Context) {
@@ -207,13 +205,4 @@ func (a *APIServer) serveAsset(c *gin.Context, subFS fs.FS, filepath string) {
 	c.Header("Cache-Control", cacheControl)
 	c.Header("Vary", "Accept-Encoding")
 	c.Data(http.StatusOK, contentType, data)
-}
-
-func (a *APIServer) serveStaticFiles() gin.HandlerFunc {
-	subFS, _ := fs.Sub(distFS, "dist")
-
-	return func(c *gin.Context) {
-		filepath := c.Param("filepath")
-		a.serveAsset(c, subFS, filepath)
-	}
 }

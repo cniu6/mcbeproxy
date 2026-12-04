@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,6 +68,8 @@ func (p *PlainTCPProxy) Listen(ctx context.Context) error {
 		return fmt.Errorf("listener not started")
 	}
 
+	var retry acceptRetryState
+	backoff := 5 * time.Millisecond
 	for {
 		select {
 		case <-ctx.Done():
@@ -75,18 +79,34 @@ func (p *PlainTCPProxy) Listen(ctx context.Context) error {
 
 		conn, err := p.listener.Accept()
 		if err != nil {
-			if p.closed.Load() {
+			if p.closed.Load() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			if ne, ok := err.(net.Error); ok && ne.Temporary() {
-				time.Sleep(50 * time.Millisecond)
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				if !sleepAcceptRetry(ctx, 50*time.Millisecond) {
+					return ctx.Err()
+				}
 				continue
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return err
+			log, giveUp := retry.fail(time.Now())
+			if log {
+				logger.Warn("PlainTCPProxy: accept failed for %s, retrying in %v: %v", p.listener.Addr(), backoff, err)
+			}
+			if giveUp {
+				return err
+			}
+			if !sleepAcceptRetry(ctx, backoff) {
+				return ctx.Err()
+			}
+			backoff = min(backoff*2, time.Second)
+			continue
 		}
+		retry.succeed()
+		backoff = 5 * time.Millisecond
 
 		p.wg.Add(1)
 		go func(c net.Conn) {
@@ -192,11 +212,11 @@ func relayStream(local net.Conn, localReader io.Reader, remote net.Conn) (up, do
 
 	done := make(chan relayResult, 2)
 	go func() {
-		n, err := relayCopy(remote, localReader)
+		n, err := relayCopyAdaptive(remote, localReader)
 		done <- relayResult{err: err, halfClosed: closeWriteSide(remote), n: n, upstream: true}
 	}()
 	go func() {
-		n, err := relayCopy(local, remote)
+		n, err := relayCopyAdaptive(local, remote)
 		done <- relayResult{err: err, halfClosed: closeWriteSide(local), n: n}
 	}()
 
@@ -222,13 +242,64 @@ func relayStream(local net.Conn, localReader io.Reader, remote net.Conn) (up, do
 // fresh 32 KiB buffer per direction per connection.
 var relayBufPool = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 
-// relayCopy is io.Copy with a pooled buffer. io.CopyBuffer still prefers
-// WriterTo/ReaderFrom, so TCP-to-TCP keeps the kernel splice path on Linux;
-// the buffer is only used for wrapped (outbound) connections.
-func relayCopy(dst io.Writer, src io.Reader) (int64, error) {
-	buf := relayBufPool.Get().(*[32 << 10]byte)
-	defer relayBufPool.Put(buf)
-	return io.CopyBuffer(dst, src, buf[:])
+// relaySmallBufSize is the buffer an idle or low-rate relay direction holds.
+const relaySmallBufSize = 4 << 10
+
+var relaySmallBufPool = sync.Pool{New: func() any { return new([relaySmallBufSize]byte) }}
+
+// relayCopyAdaptive copies src to dst like io.Copy, but a direction only
+// keeps a 4 KiB pooled buffer while the stream is quiet: a read that fills it
+// promotes the next read to the 32 KiB pooled buffer and a short read demotes
+// it again, so an idle connection costs 4 KiB per direction instead of two
+// 32 KiB buffers (io.CopyBuffer ignores the buffer for TCP sources/targets and
+// allocates its own). TCP-to-TCP on Linux keeps the kernel splice path, which
+// holds no userspace buffer at all.
+func relayCopyAdaptive(dst io.Writer, src io.Reader) (int64, error) {
+	if _, ok := dst.(*net.TCPConn); ok && runtime.GOOS == "linux" {
+		if _, ok := src.(*net.TCPConn); ok {
+			return io.Copy(dst, src)
+		}
+	}
+	small := relaySmallBufPool.Get().(*[relaySmallBufSize]byte)
+	var big *[32 << 10]byte
+	defer func() {
+		relaySmallBufPool.Put(small)
+		if big != nil {
+			relayBufPool.Put(big)
+		}
+	}()
+	buf := small[:]
+	var total int64
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			nw, werr := dst.Write(buf[:n])
+			if nw < n && werr == nil {
+				werr = io.ErrShortWrite
+			}
+			if nw > 0 {
+				total += int64(nw)
+			}
+			if werr != nil {
+				return total, werr
+			}
+			switch {
+			case big == nil && n == len(buf):
+				big = relayBufPool.Get().(*[32 << 10]byte)
+				buf = big[:]
+			case big != nil && n <= relaySmallBufSize:
+				relayBufPool.Put(big)
+				big = nil
+				buf = small[:]
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
 }
 
 func closeWriteSide(conn net.Conn) bool {

@@ -48,6 +48,60 @@ type listenerPacketJob struct {
 	buf        *[]byte
 }
 
+const (
+	acceptRetryLogInterval = 30 * time.Second
+	acceptRetryMaxFailures = 30
+	acceptRetryMinDuration = 30 * time.Second
+)
+
+// acceptRetryState rate-limits accept-failure logging and detects a
+// persistently failing listener: the first failure logs immediately, then at
+// most once per acceptRetryLogInterval while failures continue; a successful
+// Accept resets everything.
+type acceptRetryState struct {
+	failures     int
+	firstFailure time.Time
+	lastWarn     time.Time
+}
+
+// fail records a non-timeout accept error and reports whether to log a
+// warning now, and whether the listener should give up: after
+// acceptRetryMaxFailures consecutive failures spanning at least
+// acceptRetryMinDuration.
+func (s *acceptRetryState) fail(now time.Time) (log, giveUp bool) {
+	s.failures++
+	if s.failures == 1 {
+		s.firstFailure = now
+	}
+	if s.lastWarn.IsZero() || now.Sub(s.lastWarn) >= acceptRetryLogInterval {
+		s.lastWarn = now
+		log = true
+	}
+	giveUp = s.failures >= acceptRetryMaxFailures && now.Sub(s.firstFailure) >= acceptRetryMinDuration
+	return log, giveUp
+}
+
+func (s *acceptRetryState) succeed() {
+	*s = acceptRetryState{}
+}
+
+// sleepAcceptRetry waits d or until ctx is done; ctx may be nil. It reports
+// whether the full delay elapsed.
+func sleepAcceptRetry(ctx context.Context, d time.Duration) bool {
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func defaultUDPListenerWorkerCount() int {
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 4 {
@@ -641,13 +695,6 @@ func (l *UDPListener) receiveFromRemote(sess *session.Session) {
 			}
 		}
 	}
-}
-
-// rejectDisabledServer sends a disconnect packet to a client trying to connect to a disabled server.
-func (l *UDPListener) rejectDisabledServer(clientAddr *net.UDPAddr, message string) {
-	// Build disconnect packet with custom message
-	disconnectPacket := l.forwarder.BuildDisconnectPacket(message)
-	l.conn.WriteToUDP(disconnectPacket, clientAddr)
 }
 
 // GetCachedLatency returns the cached latency in milliseconds.

@@ -314,7 +314,7 @@ func loadOrCreateNetherNetIdentity(path string) (*nethernet.Identity, error) {
 		if err != nil {
 			return nil, fmt.Errorf("nethernet identity: generate key: %w", err)
 		}
-		return nethernet.GenerateServerIdentity(key, "self")
+		return nethernet.ServerIdentity(key, "self")
 	}
 	if data, err := os.ReadFile(path); err == nil {
 		block, _ := pem.Decode(data)
@@ -329,7 +329,7 @@ func loadOrCreateNetherNetIdentity(path string) (*nethernet.Identity, error) {
 		if !ok {
 			return nil, fmt.Errorf("nethernet identity: key is not ECDSA")
 		}
-		return nethernet.GenerateServerIdentity(privateKey, "self")
+		return nethernet.ServerIdentity(privateKey, "self")
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("nethernet identity: read %s: %w", path, err)
 	}
@@ -349,7 +349,7 @@ func loadOrCreateNetherNetIdentity(path string) (*nethernet.Identity, error) {
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0600); err != nil {
 		return nil, fmt.Errorf("nethernet identity: save key: %w", err)
 	}
-	return nethernet.GenerateServerIdentity(key, "self")
+	return nethernet.ServerIdentity(key, "self")
 }
 
 type signalingTCPDialer interface {

@@ -284,7 +284,7 @@ func (s *SingboxOutbound) createSOCKS5Association(ctx context.Context, serverAdd
 	}
 
 	resolvedDest := dest
-	if dest.IsFqdn() {
+	if dest.IsDomain() {
 		lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		ip, _, resolveErr := resolveOutboundServerIP(lookupCtx, dest.Fqdn)
 		cancel()

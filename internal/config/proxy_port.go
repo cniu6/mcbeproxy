@@ -135,7 +135,7 @@ func (pc *ProxyPortConfig) ApplyDefaults() {
 	if pc.Type == ProxyPortTypeSock {
 		pc.Type = ProxyPortTypeSocks4
 	}
-	if pc.AllowList == nil || len(pc.AllowList) == 0 {
+	if len(pc.AllowList) == 0 {
 		pc.AllowList = []string{"0.0.0.0/0"}
 	}
 	if pc.ID == "" && pc.Name != "" {

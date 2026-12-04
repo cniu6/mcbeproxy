@@ -133,10 +133,6 @@ func tuneUDPSocketForServer(conn *net.UDPConn, cfg *config.ServerConfig, label s
 	}
 }
 
-func tunePacketConnBuffersForServer(conn net.PacketConn, cfg *config.ServerConfig, label string) {
-	tunePacketConnBuffersForNode(conn, cfg, nil, "", label)
-}
-
 // tunePacketConnBuffersForNode tunes a leg dialed through proxy node `node`.
 // The node's own udp_socket_buffer_size wins when set (non-zero); otherwise
 // the game server's applies, and 0 on both means auto (1MB).

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -281,20 +282,27 @@ type outboundManagerImpl struct {
 	retiredSingboxOutbounds []*retiredSingboxOutbound
 	singboxInitGroup        singleflight.Group
 	singboxFactory          singboxcore.Factory
-	serverConfigUpdater     ServerConfigUpdater
-	cleanupCtx              context.Context
-	cleanupCancel           context.CancelFunc
-	serverNodeLatencyMu     sync.RWMutex
-	serverNodeLatency       map[serverNodeLatencyKey]serverNodeLatencyValue
-	serverNodeHistory       map[serverNodeLatencyKey]*serverNodeLatencyHistory
-	outboundLatencyMu       sync.RWMutex
-	outboundHistory         map[outboundLatencyKey]*outboundLatencyHistory
-	serverSelectedMu        sync.RWMutex
-	serverSelectedNode      map[string]string // serverID -> pinned node name
-	serverManualNode        map[string]bool   // serverID -> pinned by explicit manual switch
+	tcpDialers              *tcpDialerPool
+	// reloadRecreate marks nodes whose cached outbound was retired by a config
+	// change; Reload recreates only these eagerly — never-used nodes stay lazy.
+	reloadRecreate      map[string]bool
+	serverConfigUpdater ServerConfigUpdater
+	cleanupCtx          context.Context
+	cleanupCancel       context.CancelFunc
+	serverNodeLatencyMu sync.RWMutex
+	serverNodeLatency   map[serverNodeLatencyKey]serverNodeLatencyValue
+	serverNodeHistory   map[serverNodeLatencyKey]*serverNodeLatencyHistory
+	outboundLatencyMu   sync.RWMutex
+	outboundHistory     map[outboundLatencyKey]*outboundLatencyHistory
+	serverSelectedMu    sync.RWMutex
+	serverSelectedNode  map[string]string // serverID -> pinned node name
+	serverManualNode    map[string]bool   // serverID -> pinned by explicit manual switch
 }
 
 func (m *outboundManagerImpl) retireSingboxOutboundLocked(name string) {
+	if m.tcpDialers != nil {
+		m.tcpDialers.retireNode(name)
+	}
 	outbound, ok := m.singboxOutbounds[name]
 	if !ok || outbound == nil {
 		return
@@ -474,7 +482,9 @@ func NewOutboundManagerWithSingboxFactoryAndConfig(serverConfigUpdater ServerCon
 		singboxOutbounds:       make(map[string]singboxcore.UDPOutbound),
 		singboxOutboundConfigs: make(map[string]*config.ProxyOutbound),
 		singboxLastUsed:        make(map[string]time.Time),
+		reloadRecreate:         make(map[string]bool),
 		singboxFactory:         factory,
+		tcpDialers:             newTCPDialerPool(),
 		serverConfigUpdater:    serverConfigUpdater,
 		serverNodeLatency:      make(map[serverNodeLatencyKey]serverNodeLatencyValue),
 		serverNodeHistory:      make(map[serverNodeLatencyKey]*serverNodeLatencyHistory),
@@ -1378,7 +1388,12 @@ func (m *outboundManagerImpl) UpdateOutbound(name string, cfg *config.ProxyOutbo
 	}
 
 	// Runtime-affecting change: switch future dials to a fresh runtime while the
-	// old runtime drains through its own tracked PacketConns.
+	// old runtime drains through its own tracked PacketConns. Only nodes that
+	// actually had a cached outbound are recreated eagerly by Reload; nodes
+	// that were never used stay lazy.
+	if _, hadCached := m.singboxOutbounds[name]; hadCached {
+		m.reloadRecreate[name] = true
+	}
 	m.retireSingboxOutboundLocked(name)
 	m.outbounds[name] = cfg.CloneWithFreshRuntime()
 	return nil
@@ -1428,9 +1443,9 @@ func (m *outboundManagerImpl) CheckHealth(ctx context.Context, name string) erro
 	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	dialer, err := m.singboxFactory.CreateDialer(checkCtx, cfg)
+	dialer, release, err := m.acquireTCPDialer(checkCtx, cfg)
 	if err == nil {
-		defer dialer.Close()
+		defer release()
 	}
 
 	if err != nil {
@@ -1690,27 +1705,133 @@ func (m *outboundManagerImpl) DialTCPContext(ctx context.Context, outboundName, 
 	if !ok || cfg == nil {
 		return nil, ErrOutboundNotFound
 	}
-	dialer, err := m.singboxFactory.CreateDialer(ctx, cfg.Clone())
+	dialer, release, err := m.acquireTCPDialer(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create signaling outbound %s: %w", selected, err)
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", destination)
 	if err != nil {
-		_ = dialer.Close()
-		return nil, fmt.Errorf("dial signaling outbound %s: %w", selected, err)
+		release()
+		if isDeadTCPDialerError(err) {
+			// The shared dialer itself is dead; retire it and retry once with a fresh one.
+			m.tcpDialers.retireDialer(dialer)
+			dialer, release, err = m.acquireTCPDialer(ctx, cfg)
+			if err != nil {
+				return nil, fmt.Errorf("create signaling outbound %s: %w", selected, err)
+			}
+			conn, err = dialer.DialContext(ctx, "tcp", destination)
+			if err != nil {
+				release()
+				return nil, fmt.Errorf("dial signaling outbound %s: %w", selected, err)
+			}
+		} else {
+			return nil, fmt.Errorf("dial signaling outbound %s: %w", selected, err)
+		}
 	}
-	return &managedTCPConn{Conn: conn, closeDialer: dialer.Close}, nil
+	return &managedTCPConn{Conn: conn, release: release}, nil
+}
+
+// acquireTCPDialer returns a pooled sing-box dialer for cfg plus a release
+// function that must be called exactly once. Chain nodes key the pool entry on
+// the resolved hop configs so hop edits invalidate dependents.
+func (m *outboundManagerImpl) acquireTCPDialer(ctx context.Context, cfg *config.ProxyOutbound) (singboxcore.Dialer, func(), error) {
+	if m.tcpDialers == nil || cfg == nil {
+		return nil, nil, ErrOutboundNotFound
+	}
+	key, node, deps, ok := m.tcpDialerSpec(cfg)
+	if !ok {
+		// Unresolvable chain: preserve the old per-dial behavior so the
+		// factory's own error surfaces unchanged.
+		d, err := m.singboxFactory.CreateDialer(ctx, cfg.Clone())
+		if err != nil {
+			return nil, nil, err
+		}
+		return d, func() { _ = d.Close() }, nil
+	}
+	cfgCopy := cfg.Clone()
+	return m.tcpDialers.acquire(ctx, key, node, deps, func(ctx context.Context) (singboxcore.Dialer, error) {
+		return m.singboxFactory.CreateDialer(ctx, cfgCopy)
+	})
+}
+
+// tcpDialerSpec computes the pool key, owning node name and dependency hop
+// names for cfg. ok is false when a chain cannot be fully resolved.
+func (m *outboundManagerImpl) tcpDialerSpec(cfg *config.ProxyOutbound) (key, node string, deps []string, ok bool) {
+	node = cfg.Name
+	base := proxyOutboundDialerCacheKey(cfg)
+	if !cfg.IsChainProxy() {
+		return base, node, nil, true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var hopKeys []string
+	depSet := make(map[string]bool)
+	visited := map[string]bool{cfg.Name: true}
+	if !m.collectTCPDialerHops(cfg, visited, depSet, &hopKeys) || len(hopKeys) == 0 {
+		return "", "", nil, false
+	}
+	for name := range depSet {
+		deps = append(deps, name)
+	}
+	return base + "|" + strings.Join(hopKeys, "|"), node, deps, true
+}
+
+func (m *outboundManagerImpl) collectTCPDialerHops(cfg *config.ProxyOutbound, visited map[string]bool, depSet map[string]bool, hopKeys *[]string) bool {
+	for _, name := range cfg.GetChain() {
+		name = strings.TrimSpace(name)
+		if name == "" || visited[name] {
+			return false
+		}
+		visited[name] = true
+		depSet[name] = true
+		hop, exists := m.outbounds[name]
+		if !exists || hop == nil {
+			return false
+		}
+		if hop.IsChainProxy() {
+			if !m.collectTCPDialerHops(hop, visited, depSet, hopKeys) {
+				return false
+			}
+			continue
+		}
+		*hopKeys = append(*hopKeys, proxyOutboundDialerCacheKey(hop))
+	}
+	return true
+}
+
+// isDeadTCPDialerError reports whether err indicates the pooled dialer itself
+// is dead (closed client) rather than the destination being unreachable.
+func isDeadTCPDialerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"dialer is closed",
+		"client is closed",
+		"client closed",
+		"use of closed",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 type managedTCPConn struct {
 	net.Conn
-	closeDialer func() error
+	release func()
+	once    sync.Once
 }
 
 func (c *managedTCPConn) Close() error {
 	connErr := c.Conn.Close()
-	if c.closeDialer != nil {
-		_ = c.closeDialer()
+	if c.release != nil {
+		c.once.Do(c.release)
 	}
 	return connErr
 }
@@ -1810,6 +1931,58 @@ success:
 	}, nil
 }
 
+// createSingboxOutboundCached creates and caches the UDP outbound for name
+// inside the shared singleflight group, so concurrent first-use dials and
+// Reload never create the same node twice. It is a no-op when a cached
+// outbound already exists.
+func (m *outboundManagerImpl) createSingboxOutboundCached(name string) error {
+	_, err, _ := m.singboxInitGroup.Do(name, func() (interface{}, error) {
+		m.mu.Lock()
+		if _, ok := m.singboxOutbounds[name]; ok {
+			m.mu.Unlock()
+			return nil, nil
+		}
+		currentCfg, exists := m.outbounds[name]
+		if !exists || currentCfg == nil {
+			m.mu.Unlock()
+			return nil, ErrOutboundNotFound
+		}
+		cfgCopy := currentCfg.Clone()
+		m.mu.Unlock()
+
+		singboxOutbound, createErr := m.singboxFactory.CreateUDPOutbound(context.Background(), cfgCopy)
+		if createErr != nil {
+			return nil, createErr
+		}
+		// 单跳出站：连接时冻结该节点的名称/协议，不从最新全局配置回查。
+		if out, ok := singboxOutbound.(*SingboxOutbound); ok {
+			out.hop = routeHopIdentity{index: 1, name: cfgCopy.Name, protocol: string(cfgCopy.Type)}
+			if out.hy2ConnFactory != nil {
+				out.hy2ConnFactory.hop = out.hop
+			}
+		}
+
+		m.mu.Lock()
+		if _, ok := m.singboxOutbounds[name]; ok {
+			m.mu.Unlock()
+			_ = singboxOutbound.Close()
+			return nil, nil
+		}
+		currentCfg, exists = m.outbounds[name]
+		if !exists || currentCfg == nil {
+			m.mu.Unlock()
+			_ = singboxOutbound.Close()
+			return nil, ErrOutboundNotFound
+		}
+		m.singboxOutbounds[name] = singboxOutbound
+		m.singboxOutboundConfigs[name] = currentCfg
+		m.singboxLastUsed[name] = time.Now()
+		m.mu.Unlock()
+		return nil, nil
+	})
+	return err
+}
+
 // getOrCreateSingboxOutbound gets an existing sing-box outbound or creates a new one.
 func (m *outboundManagerImpl) getOrCreateSingboxOutbound(cfg *config.ProxyOutbound) (*activeSingboxOutbound, error) {
 	if cfg == nil {
@@ -1824,51 +1997,7 @@ func (m *outboundManagerImpl) getOrCreateSingboxOutbound(cfg *config.ProxyOutbou
 		}
 		m.mu.Unlock()
 
-		_, err, _ := m.singboxInitGroup.Do(cfg.Name, func() (interface{}, error) {
-			m.mu.Lock()
-			if _, ok := m.singboxOutbounds[cfg.Name]; ok {
-				m.mu.Unlock()
-				return nil, nil
-			}
-			currentCfg, exists := m.outbounds[cfg.Name]
-			if !exists || currentCfg == nil {
-				m.mu.Unlock()
-				return nil, ErrOutboundNotFound
-			}
-			cfgCopy := currentCfg.Clone()
-			m.mu.Unlock()
-
-			singboxOutbound, createErr := m.singboxFactory.CreateUDPOutbound(context.Background(), cfgCopy)
-			if createErr != nil {
-				return nil, createErr
-			}
-			// 单跳出站：连接时冻结该节点的名称/协议，不从最新全局配置回查。
-			if out, ok := singboxOutbound.(*SingboxOutbound); ok {
-				out.hop = routeHopIdentity{index: 1, name: cfgCopy.Name, protocol: string(cfgCopy.Type)}
-				if out.hy2ConnFactory != nil {
-					out.hy2ConnFactory.hop = out.hop
-				}
-			}
-
-			m.mu.Lock()
-			if _, ok := m.singboxOutbounds[cfg.Name]; ok {
-				m.mu.Unlock()
-				_ = singboxOutbound.Close()
-				return nil, nil
-			}
-			currentCfg, exists = m.outbounds[cfg.Name]
-			if !exists || currentCfg == nil {
-				m.mu.Unlock()
-				_ = singboxOutbound.Close()
-				return nil, ErrOutboundNotFound
-			}
-			m.singboxOutbounds[cfg.Name] = singboxOutbound
-			m.singboxOutboundConfigs[cfg.Name] = currentCfg
-			m.singboxLastUsed[cfg.Name] = time.Now()
-			m.mu.Unlock()
-			return nil, nil
-		})
-		if err != nil {
+		if err := m.createSingboxOutboundCached(cfg.Name); err != nil {
 			return nil, err
 		}
 	}
@@ -2081,6 +2210,9 @@ func (m *outboundManagerImpl) cleanupIdleOutbounds() {
 			}
 			m.closeReadyRetiredSingboxOutboundsLocked()
 			m.mu.Unlock()
+			if m.tcpDialers != nil {
+				m.tcpDialers.sweep(now)
+			}
 			m.cleanupExpiredServerNodeLatencyHistory(now)
 			m.cleanupExpiredOutboundLatencyHistory(now)
 		}
@@ -2126,6 +2258,9 @@ func (m *outboundManagerImpl) Stop() error {
 	m.singboxOutboundConfigs = make(map[string]*config.ProxyOutbound)
 	m.singboxLastUsed = make(map[string]time.Time)
 	m.closeAllRetiredSingboxOutboundsLocked()
+	if m.tcpDialers != nil {
+		m.tcpDialers.closeAll()
+	}
 
 	return nil
 }
@@ -2135,41 +2270,60 @@ func (m *outboundManagerImpl) Stop() error {
 // that have changed or been added.
 // Requirements: 8.2
 func (m *outboundManagerImpl) Reload() error {
-	// Phase 1: Collect outbounds needing sing-box creation under read lock (fast).
-	type pendingCreate struct {
-		name string
-		cfg  *config.ProxyOutbound
-	}
-	var pending []pendingCreate
-
+	// Phase 1: only nodes whose cached outbound was retired by a config change
+	// are recreated eagerly. Nodes that never had a cached outbound stay lazy
+	// and are created on first use through the same singleflight path as dials,
+	// so a subscription refresh with hundreds of nodes does not serialize
+	// hundreds of handshakes here.
 	m.mu.RLock()
-	for name, cfg := range m.outbounds {
-		if !cfg.Enabled {
-			continue
-		}
-		if _, exists := m.singboxOutbounds[name]; !exists {
-			pending = append(pending, pendingCreate{name: name, cfg: cfg.Clone()})
+	var pending []string
+	for name := range m.reloadRecreate {
+		if cfg, exists := m.outbounds[name]; exists && cfg != nil && cfg.Enabled {
+			pending = append(pending, name)
 		}
 	}
 	m.mu.RUnlock()
+	sort.Strings(pending)
 
-	// Phase 2: Create sing-box outbounds WITHOUT holding any lock.
-	// This is the potentially slow part (network I/O, TLS handshakes, etc.)
-	// that previously blocked ALL other outbound reads (ListGroups, etc.)
-	// for extended periods when a subscription has many nodes.
-	type createResult struct {
-		name     string
-		outbound singboxcore.UDPOutbound
-		err      error
+	// Phase 2: create through the shared singleflight group with a bounded
+	// worker pool, without holding any lock. Concurrent first-use dials share
+	// the same creation, so a node is never built twice.
+	type createError struct {
+		name string
+		err  error
 	}
-	results := make([]createResult, 0, len(pending))
-	for _, p := range pending {
-		outbound, err := m.singboxFactory.CreateUDPOutbound(context.Background(), p.cfg)
-		if err != nil && outbound != nil {
-			outbound.Close()
-			outbound = nil
+	failures := make(map[string]error, len(pending))
+	if len(pending) > 0 {
+		workers := 2 * runtime.GOMAXPROCS(0)
+		if workers > 16 {
+			workers = 16
 		}
-		results = append(results, createResult{name: p.name, outbound: outbound, err: err})
+		if workers > len(pending) {
+			workers = len(pending)
+		}
+		jobs := make(chan string)
+		errCh := make(chan createError, len(pending))
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for name := range jobs {
+					if err := m.createSingboxOutboundCached(name); err != nil {
+						errCh <- createError{name: name, err: err}
+					}
+				}
+			}()
+		}
+		for _, name := range pending {
+			jobs <- name
+		}
+		close(jobs)
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			failures[e.name] = e.err
+		}
 	}
 
 	// Phase 3: Update caches under write lock (fast operations only).
@@ -2190,35 +2344,32 @@ func (m *outboundManagerImpl) Reload() error {
 		}
 	}
 
-	// Store newly created outbounds or mark failures.
-	for _, r := range results {
-		cfg, exists := m.outbounds[r.name]
-		if !exists || !cfg.Enabled {
-			if r.outbound != nil {
-				r.outbound.Close()
-			}
+	// Record health for the eagerly recreated nodes. Failures keep their
+	// pending mark so the next Reload retries them.
+	now := time.Now()
+	for _, name := range pending {
+		cfg, exists := m.outbounds[name]
+		if !exists || cfg == nil || !cfg.Enabled {
 			continue
 		}
-		if _, cached := m.singboxOutbounds[r.name]; cached {
-			// Someone else already created a cached outbound; discard ours.
-			if r.outbound != nil {
-				r.outbound.Close()
-			}
-			continue
-		}
-		if r.err != nil {
+		if err, failed := failures[name]; failed {
 			cfg.SetHealthy(false)
-			cfg.SetLastError(fmt.Sprintf("failed to create outbound: %v", r.err))
-			cfg.SetLastCheck(time.Now())
-			logger.Error("Failed to recreate sing-box outbound %s: %v", r.name, r.err)
+			cfg.SetLastError(fmt.Sprintf("failed to create outbound: %v", err))
+			cfg.SetLastCheck(now)
+			logger.Error("Failed to recreate sing-box outbound %s: %v", name, err)
 			continue
 		}
-		m.singboxOutbounds[r.name] = r.outbound
-		m.singboxOutboundConfigs[r.name] = cfg
-		m.singboxLastUsed[r.name] = time.Now()
 		cfg.SetHealthy(true)
 		cfg.SetLastError("")
-		cfg.SetLastCheck(time.Now())
+		cfg.SetLastCheck(now)
+		delete(m.reloadRecreate, name)
+	}
+	// Drop stale pending marks for nodes that are gone, disabled, or succeeded.
+	for name := range m.reloadRecreate {
+		cfg, exists := m.outbounds[name]
+		if !exists || cfg == nil || !cfg.Enabled {
+			delete(m.reloadRecreate, name)
+		}
 	}
 
 	m.closeReadyRetiredSingboxOutboundsLocked()

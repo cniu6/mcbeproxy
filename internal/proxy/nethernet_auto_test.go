@@ -21,7 +21,7 @@ func TestRawUDPNetherNetAutoStartsAndSurvivesUpdate(t *testing.T) {
 		_, _ = io.WriteString(w, metadata)
 	}))
 	defer upstream.Close()
-	cfg := &config.ServerConfig{ID: "raw-auto", Protocol: "raknet", ProxyMode: "auto", Target: "127.0.0.1", Port: 1, ListenAddr: "127.0.0.1:0", IdleTimeout: 300, NetherNetUpstream: upstream.URL}
+	cfg := &config.ServerConfig{ID: "raw-auto", Protocol: "raknet", ProxyMode: "auto", Target: "127.0.0.1", Port: 1, ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300, NetherNetUpstream: upstream.URL}
 	p := NewRawUDPProxy(cfg.ID, cfg, nil, session.NewSessionManager(time.Hour))
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestRawUDPNetherNetAutoKeepsLegacyUDP(t *testing.T) {
 		}
 	}()
 	defer func() { _ = target.Close(); <-echoDone }()
-	cfg := &config.ServerConfig{ID: "raw-auto-legacy", Protocol: "raknet", ProxyMode: "auto", Target: "127.0.0.1", Port: target.LocalAddr().(*net.UDPAddr).Port, ListenAddr: "127.0.0.1:0", IdleTimeout: 300}
+	cfg := &config.ServerConfig{ID: "raw-auto-legacy", Protocol: "raknet", ProxyMode: "auto", Target: "127.0.0.1", Port: target.LocalAddr().(*net.UDPAddr).Port, ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300}
 	p := NewRawUDPProxy(cfg.ID, cfg, nil, session.NewSessionManager(time.Hour))
 	if err := p.Start(); err != nil {
 		t.Fatal(err)

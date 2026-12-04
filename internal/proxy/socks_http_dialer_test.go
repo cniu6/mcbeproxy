@@ -87,10 +87,6 @@ func startSOCKS5ServerWithHook(t *testing.T, username, password string, onUDPAss
 	return ln.Addr()
 }
 
-func handleSOCKS5Conn(t *testing.T, c net.Conn, username, password string) {
-	handleSOCKS5ConnWithHook(t, c, username, password, nil)
-}
-
 func handleSOCKS5ConnWithHook(t *testing.T, c net.Conn, username, password string, onUDPAssoc func()) {
 	defer c.Close()
 

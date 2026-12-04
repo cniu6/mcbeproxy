@@ -51,13 +51,6 @@ func (d *chainNxDialer) Close() error {
 	return d.tcpDialer.Close()
 }
 
-// chainPrevHop holds both the dialer and outbound of a chain hop so that
-// chainNxDialer can tunnel both TCP and UDP through the previous hop.
-type chainPrevHop struct {
-	dialer   *SingboxDialer
-	outbound *SingboxOutbound
-}
-
 var _ N.Dialer = (*chainNxDialer)(nil)
 
 // chainSingboxDialer creates a SingboxDialer for the given config, but with

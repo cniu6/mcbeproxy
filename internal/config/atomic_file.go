@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 )
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
@@ -43,17 +42,8 @@ func writeFileAtomically(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("failed to close temp file: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, path); err != nil {
-		if runtime.GOOS == "windows" {
-			if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-				return fmt.Errorf("failed to replace destination file: %w", err)
-			}
-			if retryErr := os.Rename(tmpPath, path); retryErr != nil {
-				return fmt.Errorf("failed to rename temp file into place: %w", retryErr)
-			}
-		} else {
-			return fmt.Errorf("failed to rename temp file into place: %w", err)
-		}
+	if err := replaceFile(tmpPath, path); err != nil {
+		return err
 	}
 
 	if dirHandle, err := os.Open(dir); err == nil {

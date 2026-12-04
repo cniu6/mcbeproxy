@@ -277,8 +277,8 @@ flowchart TD
 |------|------|--------|------|
 | `max_session_records` | int | 100 | 数据库中保留的最大会话记录数 |
 | `max_access_log_records` | int | 100 | 数据库中保留的最大访问日志记录数 |
-| `api_port` | int | 8080 | API 服务监听端口 |
-| `api_key` | string | "" | API 访问密钥（留空则仅允许本机访问） |
+| `api_port` | int/string | 8080 | API 服务监听地址：端口号表示监听所有网卡，也可写 `"127.0.0.1:8080"`、`"localhost:8080"`、`"[::1]:8080"` 等仅绑定指定地址 |
+| `api_key` | string | "" | 配置级 API 访问密钥；若留空且数据库也未配置 API Key，则 API 跳过鉴权，任何能访问监听地址的客户端都具有管理员权限 |
 | `api_entry_path` | string | "/mcpe-admin" | Web Dashboard 访问路径 |
 | `database_path` | string | "data.db" | SQLite 数据库文件路径 |
 | `debug_mode` | bool | false | 是否启用调试模式（详细日志） |
@@ -701,6 +701,8 @@ flowchart TD
 }
 ```
 
+ACL 说明：开启白名单时，首个连接请求（OCR）后约 10 秒内 Login 仍无法解析的全新连接会被拒绝（fail-closed）；仅配置黑名单时无法验证身份的连接放行，并按频率记录告警。NetherNet `auto` 中继在 offer 阶段另有基于已验证信令身份的 ACL（见上文自动中继说明）。
+
 ---
 
 #### 5. mitm（中间人模式）
@@ -779,7 +781,8 @@ flowchart TD
 - 在客户端入口的**同号 TCP 端口**接收 HTTP 信令，媒体与旧 RakNet 共用该数字的 UDP 端口。例如入口是 20002，就需要放行 TCP/20002 和 UDP/20002，而不是只放行 UDP。
 - 后台按目标的 HTTPS/HTTP 信令探测能力；GET `/v1/join` 的成功状态、内容类型和元数据原样从目标缓存返回，不伪造 `protocol` / `version`。初探中的首次 GET 最多额外等 200ms；慢目标可能仍暂时返回 503，不能把它直接解释为目标永久不支持。
 - POST `/v1/join/{networkId}` 转发原始 SDP offer；NetworkID 当作不透明字符串交给目标验证，目标的非 2xx 错误原样返回，2xx SDP answer 只替换 ICE candidates。
-- DTLS 指纹、`a=identity`、ICE 凭据保持不变；后续 STUN/DTLS/SCTP UDP 字节只转发、不解密，不重新编码游戏包，也不做版本转换。该路径不能解析明文玩家名/XUID；不能假定依赖这些字段的 ACL 仍能在中继中执行。
+- DTLS 指纹、`a=identity`、ICE 凭据保持不变；后续 STUN/DTLS/SCTP UDP 字节只转发、不解密，不重新编码游戏包，也不做版本转换。该路径不能解析明文玩家名/XUID。
+- `auto` 模式在 offer（POST `/v1/join/{id}`）阶段用已验证的信令身份执行与 RakNet 登录相同的黑/白名单 ACL：拒绝与不健康中继一样返回 503（不计入故障降级、不接触上游），客户端回退 RakNet 后由登录 ACL 踢出；白名单要求身份已验证（未验证直接拒绝），黑名单-only 无法评估未验证身份、放行；已建立的 NetherNet 会话在名单变更后不会被踢出（媒体已加密）；GET `/v1/join` 探测不做 ACL；纯 `udp` 的中继不执行 ACL。
 - 没有可用上游信令时返回非 2xx，不假装支持。旧 RakNet 仍可按原路径转发，但**是否回退取决于客户端和目标服实际支持**，不保证 26.60 构建都保留回退。
 - TCP 信令随自动入口启动和停止。同号 TCP 被其他服务占用时不抢占端口，原 UDP 转发继续运行；端口释放后会补绑信令，不重启 UDP。`protocol=tcp_udp` 已把 TCP 留给普通转发，不再额外绑定 NetherNet 信令。
 
@@ -1035,6 +1038,8 @@ flowchart TD
 }
 ```
 
+`binary_path` 只允许 `speederv2` 家族文件名（如 `speederv2`、`speederv2.exe`、`speederv2_amd64`、`speederv2-arm64` 等，basename 需匹配 `speederv2[variant][.exe]`，≤4096 字符、无控制字符；Windows 下拒绝 UNC/设备路径），防止配置把 `exec` 指向任意程序。`extra_args` 最多 32 项、每项 ≤256 字节且不含 NUL/CR/LF；`key`、`fec` 等字段同样 ≤256 字节且无控制字符。
+
 ### HTTPS 正向代理（TCP）
 
 在「代理端口」新增独立的 **HTTPS 代理**，保持现有 HTTP/SOCKS 端口不变。例如监听 `0.0.0.0:10821`，设置账号密码和需要的客户端 IP 白名单。证书来源支持以下两种方式（每个入口选择一种，不混用）：
@@ -1145,9 +1150,19 @@ API 使用请求头 `X-API-Key`。
 
 管理员「断线记录」每个监听器显示最近一次快照；要对比多次断线，在轮转日志中查 `RawUDP disconnect_diagnostic` 和 `UDP stall_capture`。用游戏连接 `id` 拼接同一次断线的前后采样；用 `transport` 中的 `id` 和 `created_at` 查多个游戏连接是否经过同一个观测对象，SOCKS5 原地重连再看 `association_generation`。
 
+卡顿事件（`UDP link stall`）在控制台只产生两条 WARN 记录：触发时一行摘要（server/proto/client/route/target/reasons），采集窗口结束后一份对齐的多段报告（route / trigger / timeline / hops / nodes / note）；`nodes` 段列出路由跳点和该服务器负载均衡候选节点在事件窗口内的延迟统计，`!` 标记异常（窗口内最大值超窗口前中位数 2 倍、节点不健康或窗口内有失败采样）。结构化 `UDP stall_capture` JSON 只写入日志文件（`logger.DiagnosticFileOnly`，同 16 KiB 上限与截断规则），不再刷屏控制台；渲染与节点查询在有界 worker 上进行（16 个任务、节点查询 50ms 预算），采样协程不被阻塞。空闲时链路采样降为 5 秒一轮，有连接或 NetherNet 会话时恢复 1 秒。
+
 - `end_reason` / `end_trigger` 是代理结束会话的条件与来源，`flow_observation` 是结束时看到的流量方向，不是远端根因。双向已停包时，即使结束条件是客户端静默，也不等于客户端先故障。读超时后又收到上游包时，`traffic_after_last_io` 会标出来。
 - `route_hops` 按代理到目标的实际出站顺序列出；`observed=false` 表示没有该跳的运行时诊断。`shared_transport` 的报文可能是其他会话或保活；共享载体还有包，不证明这名玩家的游戏会话还通。
 - 不记录包正文。诊断文件日志沿用现有异步队列和轮转策略；高负载覆盖会记录 `overwritten`。`details_truncated` / `transport_truncated` 表示详情已限长。
+
+### 内部实现备注
+
+- TCP 信令/健康检查/节点测试等拨号复用按节点配置池化的 dialer（空闲 5 分钟回收、上限 256），不再每条连接做一次完整代理握手；节点配置或链式跳点变更会让依赖它的池化项失效重建。
+- 订阅刷新等触发的 `Reload` 只重建「已有缓存实例且配置变更」的节点，从未使用的节点保持惰性、首次使用时才创建；多节点重建走有界并行（≤16 worker），与首次使用共用 singleflight，不会重复创建。
+- 会话持久化（`sessionPersister`）不阻塞也不内联写库：4096 有界队列 + 上限 262144 的溢出缓冲，溢出丢最旧并限频告警。
+- 所有配置文件（`config.json`、`proxy_outbounds.json`、`proxy_ports.json`、订阅配置等）以 `0600` 原子写入（POSIX 仅所有者可读写；Windows 用 `MoveFileEx` 原子替换）。
+- API 认证读取 `api_keys` 表的内存快照（30 秒 TTL，过期/未命中时重载），不再每请求查库；访问日志走有界异步队列，关闭时 flush。
 
 ## 开发与构建
 

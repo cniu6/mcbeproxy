@@ -110,7 +110,7 @@ func TestProtocolVersionMismatchHandling(t *testing.T) {
 func formatInt32(v int32) string {
 	buf := &bytes.Buffer{}
 	binary.Write(buf, binary.BigEndian, v)
-	return string(buf.Bytes())
+	return buf.String()
 }
 
 // TestBuildDisconnectPacket tests that disconnect packets are properly constructed.

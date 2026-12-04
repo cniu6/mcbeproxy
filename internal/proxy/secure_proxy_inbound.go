@@ -364,7 +364,9 @@ func (r *securePortRuntime) copyTCP(id *proxyPortIdentity, a, b net.Conn) {
 	wg.Add(2)
 	copyOne := func(dst, src net.Conn, up bool) {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
+		bufPtr := relayBufPool.Get().(*[32 << 10]byte)
+		buf := bufPtr[:]
+		defer relayBufPool.Put(bufPtr)
 		for {
 			n, err := src.Read(buf)
 			if n > 0 {

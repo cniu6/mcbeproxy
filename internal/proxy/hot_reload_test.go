@@ -109,7 +109,7 @@ func TestUpdateConfigWhileForwarding(t *testing.T) {
 
 // 自动入口与UDP监听同生命周期；热更新只重新探测，停止后不能被更新复活。
 func TestNetherNetRelayHotUpdateKeepsAutomaticListener(t *testing.T) {
-	cfg := &config.ServerConfig{ID: "automatic", Target: "127.0.0.1", Port: 1, ListenAddr: "127.0.0.1:0", IdleTimeout: 300}
+	cfg := &config.ServerConfig{ID: "automatic", Target: "127.0.0.1", Port: 1, ListenAddr: udpTwinAddr(t, "127.0.0.1"), IdleTimeout: 300}
 	p := NewPlainUDPProxy(cfg.ID, cfg)
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
@@ -148,16 +148,11 @@ func TestNetherNetRelayHotUpdateKeepsAutomaticListener(t *testing.T) {
 
 func newTestRelay(t *testing.T) (*netherNetRelay, *net.UDPConn) {
 	t.Helper()
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { udp.Close() })
 	cfg := &config.ServerConfig{ID: "relay-unit", Target: "127.0.0.1", Port: 1}
-	r, err := newNetherNetRelay("relay-unit", func() *config.ServerConfig { return cfg }, nil, udp)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, udp := newRelayOnTwinPort(t, func(udp *net.UDPConn) (*netherNetRelay, error) {
+		return newNetherNetRelay("relay-unit", func() *config.ServerConfig { return cfg }, nil, udp)
+	})
+	t.Cleanup(func() { udp.Close() })
 	return r, udp
 }
 

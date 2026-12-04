@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -259,6 +260,39 @@ func (l *Logger) log(level Level, format string, args ...any) {
 	}
 }
 
+// logFileOnly writes a message only to the log file, never the console.
+// Used for high-volume structured diagnostics that must not flood the console.
+func (l *Logger) logFileOnly(level Level, format string, args ...any) {
+	if level < Level(l.level.Load()) {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if level < Level(l.level.Load()) || !l.config.EnableFileLog || l.fileOutput == nil {
+		return
+	}
+
+	timestamp := time.Now().Format("2006-01-02 15:04:05")
+	prefix := l.prefix
+	if prefix != "" {
+		prefix = "[" + prefix + "] "
+	}
+
+	msg := fmt.Sprintf(format, args...)
+	logLine := fmt.Sprintf("%s [%s] %s%s\n", timestamp, level.String(), prefix, msg)
+
+	today := time.Now().Format("2006-01-02")
+	if l.currentDate != today {
+		l.rotateLogFile()
+	}
+	l.checkAndRotateBySize()
+	if l.fileOutput != nil {
+		l.fileOutput.WriteString(logLine)
+	}
+}
+
 // Debug logs a debug message.
 func (l *Logger) Debug(format string, args ...any) {
 	l.log(LevelDebug, format, args...)
@@ -384,7 +418,7 @@ func LogStartup(config *StartupConfig) {
 	Info("-------------------------------------------------")
 	if config != nil {
 		Info("Configuration Summary:")
-		Info("  API Port: %d", config.APIPort)
+		Info("  API Address: %s", config.APIAddr)
 		Info("  Database: %s", config.DatabasePath)
 		Info("  Server Count: %d", config.ServerCount)
 		Info("  Max Session Records: %d", config.MaxSessionRecords)
@@ -404,21 +438,40 @@ func logAccessEntries(config *StartupConfig) {
 		hosts = []string{"127.0.0.1"}
 	}
 	entry := normalizeEntryPath(config.APIEntryPath)
+	baseURLs := accessBaseURLs(config.APIAddr, hosts)
 
 	Info("-------------------------------------------------")
 	Info("管理后台入口 (Admin Dashboard):")
-	for _, host := range hosts {
-		Info("  http://%s:%d%s", host, config.APIPort, entry)
+	for _, base := range baseURLs {
+		Info("  %s%s", base, entry)
 	}
 	Info("公开状态页 (Public Status):")
-	for _, host := range hosts {
-		Info("  http://%s:%d/api/web/index", host, config.APIPort)
+	for _, base := range baseURLs {
+		Info("  %s/api/web/index", base)
 	}
 	if config.APIKeyConfigured {
 		Info("访问鉴权: 已配置 API Key (需在后台或 X-API-Key 请求头中提供)")
 	} else {
-		Warn("访问鉴权: 未配置 API Key —— 任何能访问 %d 端口的人都拥有管理员权限（入口路径不是鉴权）。请在 config.json 设置 api_key", config.APIPort)
+		Warn("访问鉴权: 未配置 API Key —— 任何能访问 %s 的人都拥有管理员权限（入口路径不是鉴权）。请在 config.json 设置 api_key", config.APIAddr)
 	}
+}
+
+// accessBaseURLs expands the API listen address (":8080" or "host:port") into
+// the http:// base URLs shown at startup. An all-interfaces bind is expanded
+// over the advertised access hosts; a specific bind is shown as-is.
+func accessBaseURLs(apiAddr string, hosts []string) []string {
+	host, port, err := net.SplitHostPort(apiAddr)
+	if err != nil {
+		return []string{"http://" + apiAddr}
+	}
+	if host != "" {
+		return []string{"http://" + net.JoinHostPort(host, port)}
+	}
+	urls := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		urls = append(urls, "http://"+net.JoinHostPort(h, port))
+	}
+	return urls
 }
 
 // normalizeEntryPath ensures the admin entry path has a leading slash and a
@@ -437,7 +490,7 @@ func normalizeEntryPath(entry string) string {
 
 // StartupConfig holds configuration information for startup logging.
 type StartupConfig struct {
-	APIPort             int
+	APIAddr             string
 	DatabasePath        string
 	ServerCount         int
 	MaxSessionRecords   int

@@ -23,7 +23,6 @@ const (
 
 var (
 	crashHandlerOnce             sync.Once
-	crashOutputFile              *os.File
 	crashReportFileOutputEnabled atomic.Bool
 )
 
@@ -69,7 +68,6 @@ func installCrashOutputFile(logDir string) {
 		return
 	}
 
-	crashOutputFile = f
 	Info("Crash output capture enabled: %s", crashPath)
 }
 

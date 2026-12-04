@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -53,8 +52,6 @@ type proxyOutboundUsageActivityProvider interface {
 	GetActiveSessionsForServer(serverID string) int
 	GetActiveConnectionsForProxyPort(portID string) int
 }
-
-var metadataLikeImportNamePattern = regexp.MustCompile(`(?i)^(剩余流量|套餐到期|到期时间|过期时间|流量重置|订阅信息|订阅更新时间|更新时间|使用说明|官网|公告|客服|telegram|tg|email|邮箱)\s*[：:]`)
 
 // NewProxyOutboundHandler creates a new ProxyOutboundHandler instance.
 func NewProxyOutboundHandler(configMgr *config.ProxyOutboundConfigManager, subConfigMgr *config.ProxySubscriptionConfigManager, serverConfigMgr *config.ConfigManager, outboundMgr proxy.OutboundManager) *ProxyOutboundHandler {
@@ -1162,10 +1159,6 @@ func (h *ProxyOutboundHandler) CreateProxyOutbound(c *gin.Context) {
 	respondSuccess(c, h.toDTO(cfg))
 }
 
-func isMetadataLikeImportName(name string) bool {
-	return metadataLikeImportNamePattern.MatchString(strings.TrimSpace(name))
-}
-
 func filterImportableParsedOutbounds(parsed []subscription.ParsedOutbound) []*config.ProxyOutbound {
 	items := make([]*config.ProxyOutbound, 0, len(parsed))
 	for _, item := range parsed {
@@ -1700,9 +1693,9 @@ func newHTTPTestClient(cfg httpTestClientConfig) (*http.Client, *http.Transport)
 	transport := &http.Transport{
 		DisableKeepAlives:     false,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
-		MaxIdleConnsPerHost:   8,
-		MaxConnsPerHost:       8,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       64,
 		IdleConnTimeout:       cfg.idleConnTimeout,
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 		TLSHandshakeTimeout:   cfg.tlsHandshakeTimeout,
@@ -2662,11 +2655,7 @@ func (h *ProxyOutboundHandler) DetailedTestProxyOutbound(c *gin.Context) {
 		}
 	}
 
-	// 3. Speed test if requested
-	if req.SpeedTest {
-	}
-
-	// 4. Custom HTTP request if provided
+	// 3. Custom HTTP request if provided
 	if customHTTPURL != "" {
 		if skipProxyHTTPDueToPingFailure && req.CustomHTTP != nil && !req.CustomHTTP.DirectTest {
 			customResult := HTTPTestResult{
@@ -2981,11 +2970,6 @@ type outboundPacketConnNoRetryDialer interface {
 	DialPacketConnNoRetry(ctx context.Context, outboundName string, destination string) (net.PacketConn, error)
 }
 
-func (h *ProxyOutboundHandler) openMCBEPacketConn(ctx context.Context, cfg *config.ProxyOutbound, address string) (net.PacketConn, func(), error) {
-	pc, cleanup, err, _ := h.openMCBEPacketConnWithCache(ctx, cfg, address, false)
-	return pc, cleanup, err
-}
-
 func (h *ProxyOutboundHandler) openMCBEPacketConnWithCache(ctx context.Context, cfg *config.ProxyOutbound, address string, skipCache bool) (net.PacketConn, func(), error, bool) {
 	if !skipCache && h != nil && h.outboundMgr != nil && cfg != nil && strings.TrimSpace(cfg.Name) != "" && shouldReuseCachedUDPTestOutbound(cfg) {
 		// Use NoRetry variant for tests when the manager supports it: the
@@ -3259,77 +3243,6 @@ func (h *ProxyOutboundHandler) testHTTPWithClient(ctx context.Context, client *h
 	result.ContentType = resp.Header.Get("Content-Type")
 	result.Success = resp.StatusCode >= 200 && resp.StatusCode < 400
 	logger.Debug("HTTP test completed: node=%s type=%s target=%s url=%s latency=%dms status=%d success=%v", cfg.Name, cfg.Type, target.Name, target.URL, result.LatencyMs, result.StatusCode, result.Success)
-
-	return result
-}
-
-// testDownloadSpeed tests download speed through the proxy.
-func (h *ProxyOutboundHandler) testDownloadSpeed(ctx context.Context, dialer singboxcore.Dialer, speedURL string) SpeedTestResult {
-	if ctx == nil {
-		ctx = h.serverContext()
-	}
-	result := SpeedTestResult{
-		URL: speedURL,
-	}
-
-	client, transport := newHTTPTestClient(httpTestClientConfig{
-		dialContext:           dialer.DialContext,
-		requestTimeout:        180 * time.Second,
-		tlsHandshakeTimeout:   30 * time.Second,
-		responseHeaderTimeout: 120 * time.Second,
-		idleConnTimeout:       90 * time.Second,
-	})
-	defer transport.CloseIdleConnections()
-
-	req, err := http.NewRequest("GET", speedURL, nil)
-	if err != nil {
-		result.Success = false
-		result.Error = err.Error()
-		return result
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 180*time.Second)
-	defer cancel()
-	req = req.WithContext(ctx)
-
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-
-	startTime := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		result.Success = false
-		result.Error = err.Error()
-		return result
-	}
-	defer closeHTTPResponseBody(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		result.Success = false
-		result.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return result
-	}
-
-	// Read all data and measure time
-	buffer := make([]byte, 32*1024)
-	var totalBytes int64
-
-	for {
-		n, err := resp.Body.Read(buffer)
-		totalBytes += int64(n)
-		if err != nil {
-			break
-		}
-	}
-
-	duration := time.Since(startTime)
-
-	result.Success = true
-	result.DownloadBytes = totalBytes
-	result.DurationMs = duration.Milliseconds()
-
-	if duration.Seconds() > 0 {
-		result.DownloadSpeedMbps = float64(totalBytes*8) / duration.Seconds() / 1000000
-	}
 
 	return result
 }

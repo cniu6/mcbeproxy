@@ -55,6 +55,43 @@ func TestChainTransportPacketDeadlineAndClose(t *testing.T) {
 	}
 }
 
+type failReadPacketConn struct {
+	err error
+}
+
+func (f *failReadPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	return 0, nil, f.err
+}
+func (f *failReadPacketConn) WriteTo(p []byte, a net.Addr) (int, error) { return len(p), nil }
+func (f *failReadPacketConn) Close() error                              { return nil }
+func (f *failReadPacketConn) LocalAddr() net.Addr                       { return &net.UDPAddr{} }
+func (f *failReadPacketConn) SetDeadline(t time.Time) error             { return nil }
+func (f *failReadPacketConn) SetReadDeadline(t time.Time) error         { return nil }
+func (f *failReadPacketConn) SetWriteDeadline(t time.Time) error        { return nil }
+
+// A non-timeout read error must terminate the transport worker and record
+// the error, not be retried forever.
+func TestChainTransportPacketReadErrorTerminates(t *testing.T) {
+	want := errors.New("transport dead")
+	c := newChainTransportPacket(&failReadPacketConn{err: want})
+	defer c.Close()
+	select {
+	case <-c.terminal:
+	case <-time.After(2 * time.Second):
+		t.Fatal("read worker did not terminate on non-timeout error")
+	}
+	c.mu.Lock()
+	got := c.err
+	c.mu.Unlock()
+	if got != want {
+		t.Fatalf("c.err = %v, want %v", got, want)
+	}
+	_, _, last, _ := c.diagnostic.snapshot()
+	if last.Operation != "transport_read" || last.Error != want.Error() {
+		t.Fatalf("diagnostic = %+v, want transport_read %v", last, want)
+	}
+}
+
 func TestChainShadowsocksUsesPreviousPacket(t *testing.T) {
 	denied := &chainDenyPacketDialer{}
 	cfg := &config.ProxyOutbound{Name: "ss", Type: "shadowsocks", Server: "127.0.0.1", Port: 8388, Method: "aes-128-gcm", Password: "fixture"}

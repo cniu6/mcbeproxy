@@ -4,6 +4,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
@@ -11,6 +12,21 @@ import (
 // Database wraps the SQLite database connection.
 type Database struct {
 	db *sql.DB
+	// apiKeyVersion is bumped on every api_keys mutation so in-memory readers
+	// can detect changes without polling. It lives here (not on the repository)
+	// so all APIKeyRepository instances sharing this database see the same
+	// version.
+	apiKeyVersion atomic.Uint64
+}
+
+// BumpAPIKeyVersion records an api_keys mutation.
+func (d *Database) BumpAPIKeyVersion() {
+	d.apiKeyVersion.Add(1)
+}
+
+// APIKeyVersion returns the current api_keys mutation counter.
+func (d *Database) APIKeyVersion() uint64 {
+	return d.apiKeyVersion.Load()
 }
 
 // NewDatabase creates a new database connection.

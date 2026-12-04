@@ -121,7 +121,7 @@ func main() {
 	}
 
 	logger.LogStartup(&logger.StartupConfig{
-		APIPort:             globalConfig.APIPort,
+		APIAddr:             globalConfig.APIPort.Addr(),
 		DatabasePath:        globalConfig.DatabasePath,
 		ServerCount:         configMgr.ServerCount(),
 		MaxSessionRecords:   globalConfig.MaxSessionRecords,
@@ -189,7 +189,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	apiAddr := fmt.Sprintf(":%d", globalConfig.APIPort)
+	apiAddr := globalConfig.APIPort.Addr()
 	go func() {
 		defer logger.CapturePanic("api-server")
 		logger.Info("Starting API server on %s", apiAddr)

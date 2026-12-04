@@ -126,11 +126,13 @@ func TestDispatchLoginPhasePacket_SyncFallbackWhenWorkersNotStarted(t *testing.T
 	}
 }
 
-// TestDispatchLoginPhasePacket_SyncFallbackWhenShardFull verifies that a
-// full shard queue does not block the caller (the hot loop) and does not
-// drop the packet — it must fall back to processing it synchronously right
-// there, exactly like the "workers not started" case above.
-func TestDispatchLoginPhasePacket_SyncFallbackWhenShardFull(t *testing.T) {
+// TestDispatchLoginPhasePacket_DropsWhenShardFull verifies that a full shard
+// queue does not block the caller (the hot loop), does not run the packet
+// synchronously (ACL work must never stall the shared receive loop), and
+// does not leak it: the packet's pooled buffer is returned, a drop counter
+// increments, and nothing reaches upstream. RakNet retransmits the dropped
+// datagram, so the login handshake simply retries.
+func TestDispatchLoginPhasePacket_DropsWhenShardFull(t *testing.T) {
 	p := &RawUDPProxy{serverID: "shard-full-test"}
 	shardCount := rawUDPLoginWorkerCount()
 	p.loginJobChans = make([]chan *rawUDPLoginJob, shardCount)
@@ -160,13 +162,16 @@ func TestDispatchLoginPhasePacket_SyncFallbackWhenShardFull(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatal("dispatch blocked instead of falling back to synchronous processing when its shard is full")
+		t.Fatal("dispatch blocked instead of dropping when its shard is full")
 	}
 
+	if got := p.loginJobQueueDrops.Load(); got != 1 {
+		t.Fatalf("loginJobQueueDrops = %d, want 1", got)
+	}
 	select {
 	case <-client.upstreamWriteCh:
-	case <-time.After(time.Second):
-		t.Fatal("expected the packet to still be queued upstream via the synchronous fallback")
+		t.Fatal("overflow packet must not be processed synchronously or forwarded upstream")
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
@@ -201,10 +206,9 @@ func TestStartRawUDPLoginWorkers_ShutsDownCleanly(t *testing.T) {
 // even though they're processed by a pooled worker rather than inline. This
 // is the ordering guarantee that split-packet reassembly and the Login
 // state machine depend on. The packet count here is kept comfortably under
-// rawUDPLoginJobQueueSize (32) so every packet fits in the shard's channel
-// buffer and none of them can take the synchronous-fallback path, which
-// (intentionally) does not preserve ordering — see
-// TestRawUDPLoginWorkers_ShardOverflowCanReorderSyncFallback below.
+// rawUDPLoginJobQueueSize (256) so every packet fits in the shard's channel
+// buffer; a full shard now drops instead of reordering — see
+// TestRawUDPLoginWorkers_ShardOverflowDropsPacket below.
 func TestRawUDPLoginWorkers_PreserveOrderPerClient(t *testing.T) {
 	p := &RawUDPProxy{serverID: "order-test"}
 	wg := p.startRawUDPLoginWorkers()
@@ -242,18 +246,13 @@ func TestRawUDPLoginWorkers_PreserveOrderPerClient(t *testing.T) {
 	}
 }
 
-// TestRawUDPLoginWorkers_ShardOverflowCanReorderSyncFallback documents and
-// pins down a known, accepted trade-off: dispatchLoginPhasePacket's
-// full-shard fallback processes the packet synchronously on the caller's
-// goroutine instead of blocking for queue space (see comment on
-// dispatchLoginPhasePacket). That keeps the hot loop from ever stalling or
-// dropping a packet, but it means a packet that overflows a full shard can
-// be enqueued upstream *ahead of* packets already sitting in that shard's
-// channel. This test proves that specific, bounded behavior deterministically
-// (by pre-filling the channel to capacity with a blocked worker) rather than
-// leaving it as an unverified implicit assumption.
-func TestRawUDPLoginWorkers_ShardOverflowCanReorderSyncFallback(t *testing.T) {
-	p := &RawUDPProxy{serverID: "overflow-order-test"}
+// TestRawUDPLoginWorkers_ShardOverflowDropsPacket pins down the full-shard
+// contract: the overflow packet is dropped (buffer returned to the pool,
+// counter incremented) rather than processed synchronously, so it can never
+// overtake the packets still queued in the shard and ACL/DB work never runs
+// on the caller's goroutine.
+func TestRawUDPLoginWorkers_ShardOverflowDropsPacket(t *testing.T) {
+	p := &RawUDPProxy{serverID: "overflow-drop-test"}
 	shardCount := rawUDPLoginWorkerCount()
 	p.loginJobChans = make([]chan *rawUDPLoginJob, shardCount)
 	for i := range p.loginJobChans {
@@ -266,35 +265,24 @@ func TestRawUDPLoginWorkers_ShardOverflowCanReorderSyncFallback(t *testing.T) {
 	client := newRawUDPTestClient(p, clientAddr, pc)
 
 	// Fill the shard to capacity with nobody draining it (no worker
-	// started), so every job's clientInfo/packet is "packet #0..31 queued
-	// but not yet processed" — mirroring a shard genuinely jammed by slow
-	// work for this or another client on the same shard.
+	// started), so every job is "queued but not yet processed" — mirroring
+	// a shard genuinely jammed by slow work for this or another client.
 	for i := 0; i < rawUDPLoginJobQueueSize; i++ {
 		packet := rawUDPClonePacket([]byte{0x80, 0x00, byte(i), 0x00, 0xfe, byte(i)})
 		p.loginJobChans[idx] <- &rawUDPLoginJob{clientInfo: client, packet: packet, clientAddr: clientAddr}
 	}
 
-	// One more dispatch call: the shard is full, so this must fall back to
-	// synchronous processing and land upstream immediately...
 	overflow := rawUDPClonePacket([]byte{0x80, 0x00, 0xff, 0x00, 0xfe, 0xff})
 	p.dispatchLoginPhasePacket(client, overflow, clientAddr)
 
-	select {
-	case got := <-client.upstreamWriteCh:
-		if len(got) == 0 || got[len(got)-1] != 0xff {
-			t.Fatalf("expected the overflow packet (marker=0xff) to be forwarded first via synchronous fallback, got %v", got)
-		}
-		putRawUDPBuffer(got)
-	case <-time.After(time.Second):
-		t.Fatal("overflow packet was not processed synchronously when its shard was full")
+	if got := p.loginJobQueueDrops.Load(); got != 1 {
+		t.Fatalf("loginJobQueueDrops = %d, want 1", got)
 	}
-
-	// ...strictly before any of the 32 packets still sitting in the shard
-	// channel, which haven't been touched at all (no worker is draining
-	// them in this test).
+	// The dropped packet must not have been processed: nothing is draining
+	// the shard in this test, so upstream stays empty.
 	select {
 	case <-client.upstreamWriteCh:
-		t.Fatal("no queued packet should have been processed yet — nothing is draining the shard in this test")
+		t.Fatal("overflow packet must not reach upstream")
 	case <-time.After(50 * time.Millisecond):
 	}
 }

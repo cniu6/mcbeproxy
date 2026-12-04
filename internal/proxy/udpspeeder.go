@@ -149,9 +149,20 @@ func (p *udpSpeederProcess) Stop() error {
 }
 
 func resolveUDPSpeederBinaryPath(explicitPath string) (string, error) {
+	explicitPath = strings.TrimSpace(explicitPath)
 	candidates := make([]string, 0, 4)
-	if strings.TrimSpace(explicitPath) != "" {
-		candidates = append(candidates, explicitPath)
+	if explicitPath != "" {
+		if err := config.ValidateUDPSpeederBinaryPath(explicitPath); err != nil {
+			return "", err
+		}
+		cleaned := filepath.Clean(explicitPath)
+		if info, err := os.Stat(cleaned); err == nil {
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("udp_speeder binary_path %q is not a regular file", explicitPath)
+			}
+			return cleaned, nil
+		}
+		// Missing explicit file falls through to auto-discovery.
 	}
 
 	exe, err := os.Executable()
@@ -214,4 +225,3 @@ func scanAndLogLines(serverID, stream string, r io.Reader, logFn func(format str
 		logFn("Server %s: %s: %s", serverID, stream, line)
 	}
 }
-

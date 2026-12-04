@@ -47,7 +47,7 @@ const (
 	netherNetRelayIdleTimeout        = 60 * time.Second
 	netherNetRelayUnboundTimeout     = 30 * time.Second
 	netherNetRelaySweepInterval      = 5 * time.Second
-	netherNetRelayMaxSessions        = 1024
+	netherNetRelayMaxSessions        = 16384
 	netherNetRelayUpstreamOKTTL      = 5 * time.Minute
 	netherNetRelayUpstreamBadTTL     = 30 * time.Second
 	netherNetRelayProbeTimeout       = 4 * time.Second
@@ -79,6 +79,13 @@ var netherNetPacketPool = sync.Pool{New: func() any {
 type netherNetRelayDependencies struct {
 	verifier   netherNetIdentityVerifier
 	sessionMgr *session.SessionManager
+	// accessChecker is an optional offer-time ACL gate (nil = allow), set the
+	// same late-bound way as verifier. Only RawUDPProxy's automatic relay
+	// supplies it; PlainUDPProxy's relay keeps no ACL.
+	accessChecker func(netherNetIdentityObservation) (allowed bool, reason string)
+	// stallWake nudges the owning proxy's link-stall sampler when a session is
+	// created, so the idle->active transition does not wait out the idle tick.
+	stallWake func()
 }
 
 type netherNetBridgeInfo struct {
@@ -224,7 +231,7 @@ func newNetherNetRelay(serverID string, conf func() *config.ServerConfig, outbou
 		tcp:         ln,
 		done:        make(chan struct{}),
 		firstProbe:  make(chan struct{}),
-		offers:      make(chan struct{}, 32),
+		offers:      make(chan struct{}, 256),
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	if len(deps) > 0 {
@@ -632,6 +639,29 @@ func (r *netherNetRelay) handleOffer(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	// Offer-time ACL gate, before any upstream contact. A denial answers
+	// exactly like an unhealthy relay (503) so the client falls back to
+	// RakNet, where the login-based ACL applies and shows the kick message.
+	// It must not call recordSetupFailure or influence degrade/health, and
+	// no relay lock is held while the (possibly SQLite-backed) checker runs.
+	if r.accessChecker != nil {
+		if allowed, reason := r.accessChecker(identity); !allowed {
+			// Never log an unverified claimed name: only a verified
+			// signaling identity carries a trustworthy DisplayName.
+			player := ""
+			if identity.Status == "verified_signaling" && identity.DisplayName != "" {
+				player = identity.DisplayName
+			}
+			identityTag := identity.Status
+			if identity.ReasonCode != "" {
+				identityTag += ":" + identity.ReasonCode
+			}
+			logger.Info("NetherNet ACL denied: server=%s player=%q reason=%s identity=%s", r.serverID, player, reason, identityTag)
+			http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+
 	base, err := r.upstream(ctx)
 	if errors.Is(err, errNetherNetUpstreamUnknown) {
 		// An offer right after start: wait for the first probe instead of failing.
@@ -753,6 +783,9 @@ func (r *netherNetRelay) bridge(ctx context.Context, req *http.Request, answer s
 		r.lifeMu.Unlock()
 		_ = upstream.Close()
 		return "", errors.New("ICE session collision")
+	}
+	if r.stallWake != nil {
+		r.stallWake()
 	}
 	r.wg.Add(3)
 	s.workers.Add(2)
@@ -1276,17 +1309,6 @@ type netherNetRelayRecovery struct {
 	disabled bool // proxy stopped or tcp_udp owns the TCP port
 }
 
-func (r *netherNetRelayRecovery) reset() {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	r.nextTry = time.Time{}
-	r.delay = 0
-	r.disabled = false
-	r.mu.Unlock()
-}
-
 // disable stops future relay retries without disturbing a relay already live.
 func (r *netherNetRelayRecovery) disable() {
 	if r == nil {
@@ -1410,24 +1432,4 @@ func startNetherNetRelay(serverID string, conf func() *config.ServerConfig, outb
 		return nil
 	}
 	return r
-}
-
-// 热更新仅重新探测目标；入口随UDP监听启动/停止，不再维护独立启用状态。
-func syncNetherNetRelay(slot *atomic.Pointer[netherNetRelay], serverID string, conf func() *config.ServerConfig,
-	outboundMgr OutboundManager, udp *net.UDPConn, closed func() bool, deps ...netherNetRelayDependencies) {
-	if udp == nil || closed() {
-		return
-	}
-	if cur := slot.Load(); cur != nil {
-		cur.configChanged()
-		return
-	}
-	r := startNetherNetRelay(serverID, conf, outboundMgr, udp, deps...)
-	if r == nil {
-		return
-	}
-	if !slot.CompareAndSwap(nil, r) || closed() {
-		slot.CompareAndSwap(r, nil)
-		_ = r.Close()
-	}
 }

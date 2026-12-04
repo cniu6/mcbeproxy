@@ -427,34 +427,3 @@ func (a *APIServer) getWebServerLatencyHistory(c *gin.Context) {
 		"samples": samples,
 	})
 }
-
-func (a *APIServer) getWebProxyOutboundLatencyHistory(c *gin.Context) {
-	if a.proxyOutboundHandler == nil || a.proxyOutboundHandler.outboundMgr == nil {
-		respondError(c, http.StatusInternalServerError, "Outbound manager not initialized", "")
-		return
-	}
-	if a.proxyOutboundHandler.configMgr == nil {
-		respondError(c, http.StatusInternalServerError, "Proxy outbound config manager not initialized", "")
-		return
-	}
-	name := strings.TrimSpace(c.Param("name"))
-	if name == "" {
-		respondError(c, http.StatusBadRequest, "Invalid request", "name parameter is required")
-		return
-	}
-	outbound, exists := a.proxyOutboundHandler.configMgr.GetOutbound(name)
-	if !exists || outbound == nil {
-		respondError(c, http.StatusNotFound, "Proxy outbound not found", "No proxy outbound found with the specified name")
-		return
-	}
-	fromMs, _ := parseOptionalUnixMilli(c.Query("from"))
-	toMs, _ := parseOptionalUnixMilli(c.Query("to"))
-	limit := parseHistoryLimit(c.Query("limit"), a.defaultLatencyHistoryRenderLimit(), a.maxLatencyHistoryResponseLimit())
-	respondSuccess(c, map[string]interface{}{
-		"name":    name,
-		"from":    fromMs,
-		"to":      toMs,
-		"limit":   limit,
-		"metrics": a.proxyOutboundHandler.getProxyOutboundLatencyHistoryMetrics(name, fromMs, toMs, limit),
-	})
-}

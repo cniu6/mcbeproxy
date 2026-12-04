@@ -62,8 +62,23 @@ type APIServer struct {
 	// Proxy port config manager
 	proxyPortConfigMgr   *config.ProxyPortConfigManager
 	serverLatencyHistory *serverLatencyHistoryStore
+	// In-memory API key snapshot + async access-log writer
+	keyServicesOnce sync.Once
+	keyCache        *apiKeyCache
+	accessLog       *apiAccessLogWriter
 	// Global network settings (interface pinning + destination rules)
 	networkStore *netroute.Store
+}
+
+// ensureKeyServices lazily creates the key snapshot cache and async access
+// log writer so APIServer values built without NewAPIServer still work.
+func (a *APIServer) ensureKeyServices() {
+	a.keyServicesOnce.Do(func() {
+		if a.keyRepo != nil {
+			a.keyCache = newAPIKeyCache(a.keyRepo)
+			a.accessLog = newAPIAccessLogWriter(a.keyRepo)
+		}
+	})
 }
 
 func (a *APIServer) globalConfigPath() string {
@@ -224,6 +239,7 @@ func NewAPIServer(
 		proxyPortConfigMgr:   proxyPortConfigMgr,
 		serverLatencyHistory: newServerLatencyHistoryStore(globalConfig),
 	}
+	api.ensureKeyServices()
 
 	if api.proxyOutboundHandler != nil {
 		api.proxyOutboundHandler.SetLifecycleContext(api.serverContext())
@@ -558,6 +574,13 @@ func (a *APIServer) Start(addr string) error {
 
 // Stop gracefully stops the API server.
 func (a *APIServer) Stop() error {
+	a.ensureKeyServices()
+	if a.accessLog != nil {
+		if err := a.accessLog.Flush(2 * time.Second); err != nil {
+			logger.Warn("API access log flush on stop: %v", err)
+		}
+		a.accessLog.Stop()
+	}
 	a.lifecycleMu.RLock()
 	cancelLifecycle := a.lifecycleCancel
 	a.lifecycleMu.RUnlock()
@@ -616,6 +639,8 @@ func respondSuccessWithMsg(c *gin.Context, msg string, data interface{}) {
 // If no API keys are configured, authentication is skipped.
 func (a *APIServer) authMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		a.ensureKeyServices()
+
 		// Get API key from header
 		apiKey := c.GetHeader("X-API-Key")
 		isLocal := isLocalRequest(c)
@@ -624,7 +649,7 @@ func (a *APIServer) authMiddleware() gin.HandlerFunc {
 		// Check config.json api_key first
 		configKeySet := a.globalConfig != nil && a.globalConfig.APIKey != ""
 		if configKeySet {
-			if apiKey == a.globalConfig.APIKey {
+			if configAPIKeyEqual(apiKey, a.globalConfig.APIKey) {
 				c.Set(ctxAuthAnyKeyConfigured, true)
 				c.Set(ctxAuthIsAdmin, true)
 				c.Next()
@@ -632,17 +657,18 @@ func (a *APIServer) authMiddleware() gin.HandlerFunc {
 			}
 		}
 
-		// Check if any API keys exist in database
-		dbHasKeys := false
-		if a.keyRepo != nil {
-			keys, err := a.keyRepo.List()
+		// Check the in-memory snapshot of database API keys
+		var keySnap *apiKeySnapshot
+		if a.keyCache != nil {
+			snap, err := a.keyCache.snapshot()
 			if err != nil {
 				respondError(c, http.StatusInternalServerError, "检查 API Key 失败", err.Error())
 				c.Abort()
 				return
 			}
-			dbHasKeys = len(keys) > 0
+			keySnap = snap
 		}
+		dbHasKeys := keySnap != nil && keySnap.hasAny
 
 		// If no API keys configured (neither in config nor database), skip authentication
 		anyKeyConfigured := configKeySet || dbHasKeys
@@ -659,29 +685,21 @@ func (a *APIServer) authMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Validate API key from database
+		// Validate API key against the snapshot
 		if a.keyRepo == nil {
 			respondError(c, http.StatusInternalServerError, "API Key 存储未初始化", "")
 			c.Abort()
 			return
 		}
-		key, err := a.keyRepo.GetByKey(apiKey)
-		if err != nil {
-			if err == sql.ErrNoRows {
-				respondError(c, http.StatusUnauthorized, "API Key 无效", "提供的 API Key 不正确")
-				c.Abort()
-				return
-			}
-			respondError(c, http.StatusInternalServerError, "验证 API Key 失败", err.Error())
+		key, ok := keySnap.lookup(apiKey)
+		if !ok {
+			respondError(c, http.StatusUnauthorized, "API Key 无效", "提供的 API Key 不正确")
 			c.Abort()
 			return
 		}
 
-		// Log access (Requirements 10.4)
-		if err := a.keyRepo.LogAccess(apiKey, c.Request.URL.Path); err != nil {
-			// Log error but don't fail the request
-			logger.Error("Failed to log API access: %v", err)
-		}
+		// Log access asynchronously (Requirements 10.4)
+		a.accessLog.enqueue(apiKey, c.Request.URL.Path)
 
 		// Store key info in context for later use
 		c.Set("api_key", key)
@@ -704,22 +722,25 @@ func (a *APIServer) requireAdminMiddleware() gin.HandlerFunc {
 // ValidateAPIKey checks if an API key is valid.
 // Returns true if valid, false otherwise.
 func (a *APIServer) ValidateAPIKey(apiKey string) bool {
+	a.ensureKeyServices()
+
 	configKeySet := a.globalConfig != nil && a.globalConfig.APIKey != ""
-	if configKeySet && apiKey == a.globalConfig.APIKey {
+	if configKeySet && configAPIKeyEqual(apiKey, a.globalConfig.APIKey) {
 		return true
 	}
 
 	anyKeyConfigured := configKeySet
-	if a.keyRepo != nil {
-		keys, err := a.keyRepo.List()
+	if a.keyCache != nil {
+		snap, err := a.keyCache.snapshot()
 		if err != nil {
 			return false
 		}
-		anyKeyConfigured = anyKeyConfigured || len(keys) > 0
-		if apiKey != "" {
-			_, err = a.keyRepo.GetByKey(apiKey)
-			if err == nil {
-				return true
+		if snap != nil {
+			anyKeyConfigured = anyKeyConfigured || snap.hasAny
+			if apiKey != "" {
+				if _, ok := snap.lookup(apiKey); ok {
+					return true
+				}
 			}
 		}
 	}
@@ -1744,35 +1765,35 @@ func (a *APIServer) updateConfig(c *gin.Context) {
 	}
 
 	var req struct {
-		APIPort                                       int     `json:"api_port"`
-		APIEntryPath                                  string  `json:"api_entry_path"`
-		LogDir                                        string  `json:"log_dir"`
-		LogRetentionDays                              int     `json:"log_retention_days"`
-		LogMaxSizeMB                                  int     `json:"log_max_size_mb"`
-		DebugMode                                     bool    `json:"debug_mode"`
-		MaxSessionRecords                             int     `json:"max_session_records"`
-		MaxAccessLogRecords                           int     `json:"max_access_log_records"`
-		AuthVerifyEnabled                             bool    `json:"auth_verify_enabled"`
-		AuthVerifyURL                                 string  `json:"auth_verify_url"`
-		AuthCacheMinutes                              int     `json:"auth_cache_minutes"`
-		ProxyPortsEnabled                             *bool   `json:"proxy_ports_enabled"`
-		PassthroughIdleTimeout                        *int    `json:"passthrough_idle_timeout"`
-		PublicPingTimeoutSeconds                      *int    `json:"public_ping_timeout_seconds"`
-		ServerAutoPingIntervalMinutesDefault          *int    `json:"server_auto_ping_interval_minutes_default"`
-		ServerAutoPingTopCandidatesDefault            *int    `json:"server_auto_ping_top_candidates_default"`
-		ServerAutoPingFullScanModeDefault             *string `json:"server_auto_ping_full_scan_mode_default"`
-		ServerAutoPingFullScanTimeDefault             *string `json:"server_auto_ping_full_scan_time_default"`
-		ServerAutoPingFullScanIntervalHoursDefault    *int    `json:"server_auto_ping_full_scan_interval_hours_default"`
-		ProxyPortAutoPingIntervalMinutesDefault       *int    `json:"proxy_port_auto_ping_interval_minutes_default"`
-		ProxyPortAutoPingTopCandidatesDefault         *int    `json:"proxy_port_auto_ping_top_candidates_default"`
-		ProxyPortAutoPingFullScanModeDefault          *string `json:"proxy_port_auto_ping_full_scan_mode_default"`
-		ProxyPortAutoPingFullScanTimeDefault          *string `json:"proxy_port_auto_ping_full_scan_time_default"`
-		ProxyPortAutoPingFullScanIntervalHoursDefault *int    `json:"proxy_port_auto_ping_full_scan_interval_hours_default"`
-		LatencyHistoryMinIntervalMinutes              *int    `json:"latency_history_min_interval_minutes"`
-		LatencyHistoryRenderLimit                     *int    `json:"latency_history_render_limit"`
-		LatencyHistoryStorageLimit                    *int    `json:"latency_history_storage_limit"`
-		LatencyHistoryRetentionDays                   *int    `json:"latency_history_retention_days"`
-		Restart                                       bool    `json:"restart"`
+		APIPort                                       config.APIListen `json:"api_port"`
+		APIEntryPath                                  string           `json:"api_entry_path"`
+		LogDir                                        string           `json:"log_dir"`
+		LogRetentionDays                              int              `json:"log_retention_days"`
+		LogMaxSizeMB                                  int              `json:"log_max_size_mb"`
+		DebugMode                                     bool             `json:"debug_mode"`
+		MaxSessionRecords                             int              `json:"max_session_records"`
+		MaxAccessLogRecords                           int              `json:"max_access_log_records"`
+		AuthVerifyEnabled                             bool             `json:"auth_verify_enabled"`
+		AuthVerifyURL                                 string           `json:"auth_verify_url"`
+		AuthCacheMinutes                              int              `json:"auth_cache_minutes"`
+		ProxyPortsEnabled                             *bool            `json:"proxy_ports_enabled"`
+		PassthroughIdleTimeout                        *int             `json:"passthrough_idle_timeout"`
+		PublicPingTimeoutSeconds                      *int             `json:"public_ping_timeout_seconds"`
+		ServerAutoPingIntervalMinutesDefault          *int             `json:"server_auto_ping_interval_minutes_default"`
+		ServerAutoPingTopCandidatesDefault            *int             `json:"server_auto_ping_top_candidates_default"`
+		ServerAutoPingFullScanModeDefault             *string          `json:"server_auto_ping_full_scan_mode_default"`
+		ServerAutoPingFullScanTimeDefault             *string          `json:"server_auto_ping_full_scan_time_default"`
+		ServerAutoPingFullScanIntervalHoursDefault    *int             `json:"server_auto_ping_full_scan_interval_hours_default"`
+		ProxyPortAutoPingIntervalMinutesDefault       *int             `json:"proxy_port_auto_ping_interval_minutes_default"`
+		ProxyPortAutoPingTopCandidatesDefault         *int             `json:"proxy_port_auto_ping_top_candidates_default"`
+		ProxyPortAutoPingFullScanModeDefault          *string          `json:"proxy_port_auto_ping_full_scan_mode_default"`
+		ProxyPortAutoPingFullScanTimeDefault          *string          `json:"proxy_port_auto_ping_full_scan_time_default"`
+		ProxyPortAutoPingFullScanIntervalHoursDefault *int             `json:"proxy_port_auto_ping_full_scan_interval_hours_default"`
+		LatencyHistoryMinIntervalMinutes              *int             `json:"latency_history_min_interval_minutes"`
+		LatencyHistoryRenderLimit                     *int             `json:"latency_history_render_limit"`
+		LatencyHistoryStorageLimit                    *int             `json:"latency_history_storage_limit"`
+		LatencyHistoryRetentionDays                   *int             `json:"latency_history_retention_days"`
+		Restart                                       bool             `json:"restart"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondError(c, http.StatusBadRequest, "Invalid request body", err.Error())
@@ -1780,7 +1801,7 @@ func (a *APIServer) updateConfig(c *gin.Context) {
 	}
 
 	nextConfig := *a.globalConfig
-	if req.APIPort > 0 {
+	if req.APIPort.Port() > 0 {
 		nextConfig.APIPort = req.APIPort
 	}
 	if req.APIEntryPath != "" {

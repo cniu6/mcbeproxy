@@ -18,8 +18,8 @@ func TestDiagnosticWriterWritesExistingLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	writer := newDiagnosticWriter(2, func(message string) { log.Warn("%s", message) })
-	writer.enqueue("RawUDP disconnect_diagnostic fixture-control-EOF")
+	writer := newDiagnosticWriter(2, func(job diagnosticJob) { log.Warn("%s", job.message) })
+	writer.enqueue("RawUDP disconnect_diagnostic fixture-control-EOF", false)
 	if !writer.flush(time.Second) {
 		t.Fatal("诊断日志未排空")
 	}
@@ -40,20 +40,20 @@ func TestDiagnosticWriterBoundedAndNonblocking(t *testing.T) {
 	var once sync.Once
 	var mu sync.Mutex
 	var messages []string
-	writer := newDiagnosticWriter(2, func(message string) {
+	writer := newDiagnosticWriter(2, func(job diagnosticJob) {
 		once.Do(func() { close(entered); <-release })
 		mu.Lock()
-		messages = append(messages, message)
+		messages = append(messages, job.message)
 		mu.Unlock()
 	})
-	writer.enqueue("first")
+	writer.enqueue("first", false)
 	<-entered
 	done := make(chan struct{})
 	go func() {
 		for i := 0; i < 10000; i++ {
-			writer.enqueue("overflow")
+			writer.enqueue("overflow", false)
 		}
-		writer.enqueue("newest")
+		writer.enqueue("newest", false)
 		close(done)
 	}()
 	select {
@@ -92,7 +92,7 @@ func TestDiagnosticWriterBoundedAndNonblocking(t *testing.T) {
 
 func TestDiagnosticWriterFlushTimesOutWithoutBlockingProducer(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	writer := newDiagnosticWriter(1, func(string) {
+	writer := newDiagnosticWriter(1, func(diagnosticJob) {
 		select {
 		case <-entered:
 		default:
@@ -100,14 +100,14 @@ func TestDiagnosticWriterFlushTimesOutWithoutBlockingProducer(t *testing.T) {
 		}
 		<-release
 	})
-	writer.enqueue("first")
+	writer.enqueue("first", false)
 	<-entered
-	writer.enqueue("queued")
+	writer.enqueue("queued", false)
 	if writer.flush(10 * time.Millisecond) {
 		close(release)
 		t.Fatal("阻塞磁盘下flush应报告超时")
 	}
-	writer.enqueue("last")
+	writer.enqueue("last", false)
 	close(release)
 	if !writer.flush(time.Second) {
 		t.Fatal("解除阻塞后无法flush")

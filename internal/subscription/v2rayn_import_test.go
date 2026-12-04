@@ -161,7 +161,7 @@ func TestV2rayNTUICCredentialsAndCongestion(t *testing.T) {
 func TestV2rayNDefaultPortOnlyWhenMissing(t *testing.T) {
 	// A missing port is defaulted to 443; an explicit invalid port is rejected.
 	cases := []string{
-		fmt.Sprintf("anytls://fakepass@anytls.example.test?sni=anytls.example.test#anytls"),
+		"anytls://fakepass@anytls.example.test?sni=anytls.example.test#anytls",
 		"hysteria2://fakepass@hy2.example.test?sni=hy2.example.test#hy2",
 	}
 	for _, link := range cases {

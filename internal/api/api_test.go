@@ -161,6 +161,7 @@ func setupTestAPI(t *testing.T) (*APIServer, *db.Database, func()) {
 	)
 
 	cleanup := func() {
+		api.Stop()
 		database.Close()
 		os.Remove(tmpFile.Name())
 		os.Remove(configFile.Name())

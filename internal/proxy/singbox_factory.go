@@ -53,6 +53,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 
 	anytls "github.com/anytls/sing-anytls"
@@ -142,7 +143,7 @@ func (d *directDialer) DialContext(ctx context.Context, network string, destinat
 	// from Clash/Mihomo TUN. Direct system DNS may return 198.18.0.0/15 fake IPs
 	// which cause TLS handshake timeouts when connecting to proxy servers.
 	dialAddr := destination.String()
-	if destination.IsFqdn() {
+	if destination.IsDomain() {
 		ip, _, err := resolveOutboundServerIP(ctx, destination.Fqdn)
 		if err == nil && ip != nil {
 			dialAddr = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", destination.Port))
@@ -347,24 +348,6 @@ func wrapObfsConn(conn net.PacketConn, oc *hy2ObfsConfig) (net.PacketConn, error
 	default:
 		return conn, nil
 	}
-}
-
-// hy2ObfsConnFactory wraps a ConnFactory with obfuscation.
-type hy2ObfsConnFactory struct {
-	obfs *hy2ObfsConfig
-}
-
-func (f *hy2ObfsConnFactory) New(addr net.Addr) (net.PacketConn, error) {
-	conn, err := netroute.ListenUDP(addrString(addr))
-	if err != nil {
-		return nil, err
-	}
-	wrapped, err := wrapObfsConn(conn, f.obfs)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return wrapped, nil
 }
 
 // parsePortRange parses a port range string like "20000-55000" into start and end ports.
@@ -1105,7 +1088,6 @@ func upgradeToGRPC(ctx context.Context, conn net.Conn, cfg *config.ProxyOutbound
 	}
 	authority := grpcAuthority(cfg)
 	options := []grpc.DialOption{
-		grpc.WithBlock(),
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithContextDialer(func(_ context.Context, _ string) (net.Conn, error) {
 			return conn, nil
@@ -1119,9 +1101,20 @@ func upgradeToGRPC(ctx context.Context, conn net.Conn, cfg *config.ProxyOutbound
 	if authority != "" {
 		target = "passthrough:///" + authority
 	}
-	clientConn, err := grpc.DialContext(ctx, target, options...)
+	clientConn, err := grpc.NewClient(target, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create grpc client: %w", err)
+	}
+	clientConn.Connect()
+	for {
+		state := clientConn.GetState()
+		if state == connectivity.Ready {
+			break
+		}
+		if !clientConn.WaitForStateChange(ctx, state) {
+			clientConn.Close()
+			return nil, fmt.Errorf("failed to create grpc client: %w", ctx.Err())
+		}
 	}
 	client, ok := xraygrpc.NewGRPCServiceClient(clientConn).(xraygrpc.GRPCServiceClientX)
 	if !ok {
@@ -1813,14 +1806,6 @@ func isRealityAuthError(err error) bool {
 		strings.Contains(errText, "public key")
 }
 
-func dialRealityTLSLegacy(ctx context.Context, conn net.Conn, cfg *config.ProxyOutbound) (net.Conn, error) {
-	serverName, err := effectiveRealityServerName(cfg)
-	if err != nil {
-		return nil, err
-	}
-	return dialRealityTLSLegacyWithFingerprint(ctx, conn, cfg, cfg.Fingerprint, serverName)
-}
-
 func dialRealityTLSLegacyWithFingerprint(ctx context.Context, conn net.Conn, cfg *config.ProxyOutbound, fingerprintName, serverName string) (net.Conn, error) {
 	publicKeyBytes, err := decodeRealityPublicKeyValue(cfg.RealityPublicKey)
 	if err != nil {
@@ -2109,67 +2094,6 @@ func parseDestination(destination string) (M.Socksaddr, error) {
 		Fqdn: host,
 		Port: uint16(port),
 	}, nil
-}
-
-// singboxPacketConn wraps a sing-box NetPacketConn to implement net.PacketConn.
-type singboxPacketConn struct {
-	N.NetPacketConn
-	serverAddr  M.Socksaddr
-	destination M.Socksaddr
-}
-
-// ReadFrom reads a packet from the connection.
-func (c *singboxPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	n, addr, err = c.NetPacketConn.ReadFrom(p)
-	if err != nil {
-		return 0, nil, err
-	}
-	return n, addr, nil
-}
-
-// WriteTo writes a packet to the connection.
-func (c *singboxPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	return c.NetPacketConn.WriteTo(p, addr)
-}
-
-// LocalAddr returns the local network address.
-func (c *singboxPacketConn) LocalAddr() net.Addr {
-	return c.NetPacketConn.LocalAddr()
-}
-
-// Close closes the connection.
-func (c *singboxPacketConn) Close() error {
-	return c.NetPacketConn.Close()
-}
-
-// tcpPacketConn wraps a TCP connection as a PacketConn for protocols that tunnel UDP over TCP.
-type tcpPacketConn struct {
-	net.Conn
-	destination M.Socksaddr
-}
-
-// ReadFrom reads a packet from the connection.
-func (c *tcpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	n, err = c.Conn.Read(p)
-	if err != nil {
-		return 0, nil, err
-	}
-	return n, c.destination.UDPAddr(), nil
-}
-
-// WriteTo writes a packet to the connection.
-func (c *tcpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	return c.Conn.Write(p)
-}
-
-// LocalAddr returns the local network address.
-func (c *tcpPacketConn) LocalAddr() net.Addr {
-	return c.Conn.LocalAddr()
-}
-
-// Close closes the connection.
-func (c *tcpPacketConn) Close() error {
-	return c.Conn.Close()
 }
 
 // ssNativeUDPPacketConn wraps a UDP connection for native Shadowsocks UDP protocol.
@@ -2579,76 +2503,6 @@ func writeTrojanHandshake(conn net.Conn, password string, dest M.Socksaddr, udp 
 	return err
 }
 
-// writeVMessHandshake writes the VMess protocol handshake.
-func writeVMessHandshake(conn net.Conn, uuidStr, security string, alterID int, dest M.Socksaddr, udp bool) error {
-	// VMess handshake is complex and requires proper implementation
-	// For now, we write a simplified version
-	uuid, err := parseUUID(uuidStr)
-	if err != nil {
-		return err
-	}
-
-	// VMess request header
-	buf := make([]byte, 0, 128)
-
-	// Version
-	buf = append(buf, 0x01)
-
-	// UUID
-	buf = append(buf, uuid[:]...)
-
-	// Additional ID count
-	buf = append(buf, byte(alterID))
-
-	// Command: 0x01 = TCP, 0x02 = UDP
-	if udp {
-		buf = append(buf, 0x02)
-	} else {
-		buf = append(buf, 0x01)
-	}
-
-	// Port (big-endian)
-	buf = append(buf, byte(dest.Port>>8), byte(dest.Port))
-
-	// Address type and address
-	buf = appendSocksaddrWithoutPort(buf, dest)
-
-	_, err = conn.Write(buf)
-	return err
-}
-
-// writeVLESSHandshake writes the VLESS protocol handshake.
-func writeVLESSHandshake(conn net.Conn, uuidStr string, dest M.Socksaddr, udp bool) error {
-	// VLESS handshake format:
-	// [1-byte version][16-byte UUID][1-byte addon length][addon][CMD][PORT][ATYP][ADDR]
-
-	uuid, err := parseUUID(uuidStr)
-	if err != nil {
-		return err
-	}
-
-	buf := make([]byte, 0, 128)
-	buf = append(buf, 0x00) // Version
-	buf = append(buf, uuid[:]...)
-	buf = append(buf, 0x00) // Addon length (no addon)
-
-	// Command: 0x01 = TCP, 0x02 = UDP
-	if udp {
-		buf = append(buf, 0x02)
-	} else {
-		buf = append(buf, 0x01)
-	}
-
-	// Port (big-endian)
-	buf = append(buf, byte(dest.Port>>8), byte(dest.Port))
-
-	// Address
-	buf = appendSocksaddrWithoutPort(buf, dest)
-
-	_, err = conn.Write(buf)
-	return err
-}
-
 // sha224Hex returns the SHA224 hash of a string in hex format.
 func sha224Hex(s string) string {
 	h := sha256.New224()
@@ -2656,20 +2510,9 @@ func sha224Hex(s string) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// parseUUID parses a UUID string into a 16-byte array.
-func parseUUID(s string) ([16]byte, error) {
-	var uuid [16]byte
-	s = strings.ReplaceAll(s, "-", "")
-	if len(s) != 32 {
-		return uuid, errors.New("invalid UUID length")
-	}
-	_, err := hex.Decode(uuid[:], []byte(s))
-	return uuid, err
-}
-
 // appendSocksaddr appends a SOCKS address to a buffer.
 func appendSocksaddr(buf []byte, addr M.Socksaddr) []byte {
-	if addr.IsFqdn() {
+	if addr.IsDomain() {
 		buf = append(buf, 0x03) // Domain
 		buf = append(buf, byte(len(addr.Fqdn)))
 		buf = append(buf, []byte(addr.Fqdn)...)
@@ -2683,24 +2526,6 @@ func appendSocksaddr(buf []byte, addr M.Socksaddr) []byte {
 		buf = append(buf, ip6[:]...)
 	}
 	buf = append(buf, byte(addr.Port>>8), byte(addr.Port))
-	return buf
-}
-
-// appendSocksaddrWithoutPort appends a SOCKS address without port to a buffer.
-func appendSocksaddrWithoutPort(buf []byte, addr M.Socksaddr) []byte {
-	if addr.IsFqdn() {
-		buf = append(buf, 0x02) // Domain (VLESS uses 0x02 for domain)
-		buf = append(buf, byte(len(addr.Fqdn)))
-		buf = append(buf, []byte(addr.Fqdn)...)
-	} else if addr.Addr.Is4() {
-		buf = append(buf, 0x01) // IPv4
-		ip4 := addr.Addr.As4()
-		buf = append(buf, ip4[:]...)
-	} else {
-		buf = append(buf, 0x03) // IPv6 (VLESS uses 0x03 for IPv6)
-		ip6 := addr.Addr.As16()
-		buf = append(buf, ip6[:]...)
-	}
 	return buf
 }
 

@@ -47,7 +47,24 @@ func (r *APIKeyRepository) Create(key *APIKey) error {
 		return fmt.Errorf("failed to create API key: %w", err)
 	}
 
+	r.db.BumpAPIKeyVersion()
 	return nil
+}
+
+// Version returns a counter that increases on every key mutation, shared by
+// all repositories on the same database.
+func (r *APIKeyRepository) Version() uint64 {
+	return r.db.APIKeyVersion()
+}
+
+// DB returns the underlying sql.DB for batched access-log writes.
+func (r *APIKeyRepository) DB() *sql.DB {
+	return r.db.DB()
+}
+
+// CleanupAccessLogs trims api_access_log to maxLogRecords.
+func (r *APIKeyRepository) CleanupAccessLogs() error {
+	return r.cleanupLogs()
 }
 
 // GetByKey retrieves an API key by its key value.
@@ -78,6 +95,7 @@ func (r *APIKeyRepository) Delete(key string) error {
 		return sql.ErrNoRows
 	}
 
+	r.db.BumpAPIKeyVersion()
 	return nil
 }
 

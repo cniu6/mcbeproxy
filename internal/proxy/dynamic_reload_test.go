@@ -54,7 +54,7 @@ func TestProxyServer_ReloadNewServerAutoListen(t *testing.T) {
 
 	sm := session.NewSessionManager(time.Hour)
 	proxyServer, err := NewProxyServer(&config.GlobalConfig{
-		APIPort:  0,
+		APIPort:      config.APIListen{},
 		DatabasePath: filepath.Join(dir, "test.db"),
 	}, configMgr, nil)
 	if err != nil {
@@ -178,7 +178,7 @@ func TestProxyServer_ReloadRemoveServer(t *testing.T) {
 
 	sm := session.NewSessionManager(time.Hour)
 	proxyServer, err := NewProxyServer(&config.GlobalConfig{
-		APIPort:  0,
+		APIPort:      config.APIListen{},
 		DatabasePath: filepath.Join(dir, "test.db"),
 	}, configMgr, nil)
 	if err != nil {
@@ -258,7 +258,7 @@ func TestProxyServer_ReloadAddrChange(t *testing.T) {
 
 	sm := session.NewSessionManager(time.Hour)
 	proxyServer, err := NewProxyServer(&config.GlobalConfig{
-		APIPort:  0,
+		APIPort:      config.APIListen{},
 		DatabasePath: filepath.Join(dir, "test.db"),
 	}, configMgr, nil)
 	if err != nil {

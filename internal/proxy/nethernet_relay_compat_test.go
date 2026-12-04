@@ -19,16 +19,11 @@ func compatRelay(t *testing.T, handler http.Handler) *netherNetRelay {
 	t.Helper()
 	upstream := httptest.NewServer(handler)
 	t.Cleanup(upstream.Close)
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = udp.Close() })
 	cfg := &config.ServerConfig{ID: "compat", Target: "127.0.0.1", Port: 1, NetherNetUpstream: upstream.URL}
-	r, err := newNetherNetRelay(cfg.ID, func() *config.ServerConfig { return cfg }, nil, udp)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, udp := newRelayOnTwinPort(t, func(udp *net.UDPConn) (*netherNetRelay, error) {
+		return newNetherNetRelay(cfg.ID, func() *config.ServerConfig { return cfg }, nil, udp)
+	})
+	t.Cleanup(func() { _ = udp.Close() })
 	t.Cleanup(func() { _ = r.Close() })
 	select {
 	case <-r.firstProbe:
@@ -119,16 +114,11 @@ func TestNetherNetRelayCompatColdProbeWaitsBriefly(t *testing.T) {
 		_, _ = io.WriteString(w, metadata)
 	}))
 	defer upstream.Close()
-	udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
 	cfg := &config.ServerConfig{ID: "cold-probe", Target: "127.0.0.1", Port: 1, NetherNetUpstream: upstream.URL}
-	r, err := newNetherNetRelay(cfg.ID, func() *config.ServerConfig { return cfg }, nil, udp)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, udp := newRelayOnTwinPort(t, func(udp *net.UDPConn) (*netherNetRelay, error) {
+		return newNetherNetRelay(cfg.ID, func() *config.ServerConfig { return cfg }, nil, udp)
+	})
+	defer udp.Close()
 	defer r.Close()
 	response := httptest.NewRecorder()
 	start := time.Now()

@@ -102,6 +102,9 @@ type linkStallCapture struct {
 	TrackingLimit int          `json:"tracking_limit"`
 	Skipped       int          `json:"skipped_connections"`
 	Samples       []linkSample `json:"-"`
+	// Before retains the before-window samples (including the trigger sample)
+	// for report rendering; it is excluded from the JSON records.
+	Before []linkSample `json:"-"`
 }
 
 type linkHistory struct {
@@ -261,6 +264,7 @@ func (m *linkStallMonitor) observe(o linkObservation) {
 				}
 			}
 			capture.Samples = append(capture.Samples, s)
+			capture.Before = capture.Samples
 			m.emit(capture)
 			capture.Phase, capture.Samples = "after", nil
 			h.pending = &capture
@@ -307,6 +311,7 @@ func (m *linkStallMonitor) stop() {
 
 // 每行一个样本且重复事件键，避开诊断写入者的16KiB单条限制；before/after
 // 分开写，进程突停时至少已有前窗口。磁盘积压沿用Diagnostic的有界覆盖计数。
+// 结构化 JSON 只进日志文件，不上控制台；控制台记录由 link_stall_report.go 渲染。
 func writeLinkStallCapture(c linkStallCapture) {
 	type record struct {
 		linkStallCapture
@@ -322,7 +327,7 @@ func writeLinkStallCapture(c linkStallCapture) {
 				return
 			}
 			if len(prefix)+len(data) <= logger.DiagnosticMessageLimit {
-				logger.Diagnostic(prefix + string(data))
+				logger.DiagnosticFileOnly(prefix + string(data))
 				return
 			}
 			if r.Sample == nil || len(r.Sample.Transport) == 0 {
@@ -446,18 +451,92 @@ func (p *RawUDPProxy) collectLinkSamples(m *linkStallMonitor, now time.Time) {
 	m.endTick(now)
 }
 
+// linkStallIdleInterval is the sampling period while no tracked flow exists;
+// active flows keep the 1s linkSampleInterval cadence.
+const linkStallIdleInterval = 5 * time.Second
+
+// signalLinkStallWake nudges the monitor goroutine without blocking; safe to
+// call before the monitor starts (the pointer is nil then) and from any path.
+func (p *RawUDPProxy) signalLinkStallWake() {
+	if ch := p.linkStallWake.Load(); ch != nil {
+		select {
+		case *ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// hasLinkTrackedFlows reports whether any samplable flow exists, mirroring
+// the filters in collectLinkSamples. It early-exits on the first active flow.
+func (p *RawUDPProxy) hasLinkTrackedFlows() bool {
+	active := false
+	p.clients.Range(func(_, value any) bool {
+		c := value.(*rawUDPClientInfo)
+		if !c.pending.Load() && !c.kicked.Load() {
+			active = true
+			return false
+		}
+		return true
+	})
+	if active {
+		return true
+	}
+	if r := p.nnRelay.Load(); r != nil {
+		r.sessions.Range(func(_, value any) bool {
+			c := value.(*netherNetSession)
+			if !c.bound.Load() || c.client.Load() == nil {
+				return true
+			}
+			select {
+			case <-c.done:
+				return true
+			default:
+			}
+			active = true
+			return false
+		})
+	}
+	return active
+}
+
+// monitorLinkStalls samples link counters every second while flows are
+// tracked and every linkStallIdleInterval while idle. A wake signal (first
+// client/session creation) shortens the current idle sleep so the
+// idle->active transition does not lose up to 5s of samples.
 func (p *RawUDPProxy) monitorLinkStalls(ctx context.Context) {
 	defer p.wg.Done()
-	monitor := newLinkStallMonitor(monitorText(p.serverID, 128), writeLinkStallCapture)
+	monitor := newLinkStallMonitor(monitorText(p.serverID, 128), p.emitLinkStallCapture)
 	defer monitor.stop()
-	ticker := time.NewTicker(linkSampleInterval)
-	defer ticker.Stop()
+	wake := make(chan struct{}, 1)
+	p.linkStallWake.Store(&wake)
+	defer p.linkStallWake.Store(nil)
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			p.collectLinkSamples(monitor, time.Now())
+		idle := !p.hasLinkTrackedFlows()
+		delay := linkStallIdleInterval
+		if !idle {
+			delay = linkSampleInterval
+		}
+		timer := time.NewTimer(delay)
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				p.collectLinkSamples(monitor, time.Now())
+				break wait
+			case <-wake:
+				if !idle {
+					// Already at the active cadence: keep the current timer
+					// untouched so join bursts cannot starve sampling.
+					continue
+				}
+				// A flow just appeared: re-evaluate the cadence now instead
+				// of sleeping out the remaining idle interval.
+				timer.Stop()
+				break wait
+			}
 		}
 	}
 }

@@ -2025,14 +2025,6 @@ func queryFingerprint(values url.Values) string {
 	)
 }
 
-func querySpiderX(values url.Values) string {
-	return firstNonEmpty(
-		queryFirst(values, "spx"),
-		queryFirst(values, "spider-x"),
-		queryFirst(values, "spider_x"),
-	)
-}
-
 func isPlainProxyURLPath(value string) bool {
 	value = strings.TrimSpace(value)
 	return value == "" || value == "/"

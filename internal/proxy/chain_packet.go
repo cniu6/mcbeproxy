@@ -68,7 +68,7 @@ func newChainTransportPacket(pc net.PacketConn) *chainTransportPacket {
 			n, a, err := pc.ReadFrom(buf)
 			if err != nil {
 				var ne net.Error
-				if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+				if errors.As(err, &ne) && ne.Timeout() {
 					select {
 					case <-c.done:
 						return
