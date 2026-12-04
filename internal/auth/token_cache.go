@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -28,11 +29,36 @@ func NewTokenCache(path string) *TokenCache {
 	}
 }
 
+// checkWritablePath refuses to overwrite or remove an existing non-empty file
+// that does not already look like a token cache, so a misconfigured path can
+// never clobber an unrelated file. Missing and empty files proceed as usual.
+func (c *TokenCache) checkWritablePath() error {
+	data, err := os.ReadFile(c.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect token file: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	var token CachedToken
+	if err := json.Unmarshal(data, &token); err != nil ||
+		(token.AccessToken == "" && token.RefreshToken == "") {
+		return fmt.Errorf("refusing to overwrite/remove %s: not a token cache file", c.path)
+	}
+	return nil
+}
+
 // Save persists the token to the cache file as JSON.
 // Returns an error if serialization or file writing fails.
 func (c *TokenCache) Save(token *CachedToken) error {
 	if token == nil {
 		return fmt.Errorf("cannot save nil token")
+	}
+	if err := c.checkWritablePath(); err != nil {
+		return err
 	}
 
 	data, err := json.MarshalIndent(token, "", "  ")
@@ -70,6 +96,9 @@ func (c *TokenCache) Load() (*CachedToken, error) {
 // Clear removes the token cache file.
 // Returns nil if the file doesn't exist (idempotent operation).
 func (c *TokenCache) Clear() error {
+	if err := c.checkWritablePath(); err != nil {
+		return err
+	}
 	err := os.Remove(c.path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove token file: %w", err)

@@ -2179,6 +2179,9 @@ func ResolveUDPAddressContext(ctx context.Context, address string) (*net.UDPAddr
 // startListener creates and starts a listener for a server configuration.
 // It chooses between transparent UDP proxy and full RakNet proxy based on config.
 func (p *ProxyServer) startListener(serverCfg *config.ServerConfig) error {
+	if msg := serverCfg.LoadError(); msg != "" {
+		return fmt.Errorf("server %s has an invalid configuration and cannot start: %s", serverCfg.ID, msg)
+	}
 	p.listenersMu.Lock()
 	defer p.listenersMu.Unlock()
 

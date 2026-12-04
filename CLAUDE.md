@@ -99,7 +99,7 @@ One listening port, many credentials, each with its own route (node / `@group` /
 
 ### Configuration Files
 - `config.json` - Global settings (api_port accepts a port number for all interfaces or a `"host:port"` string, database path, logging)
-- `server_list.json` - MCPE server configurations (targets, ports, proxy modes; `udp_speeder.binary_path` basename must match the `speederv2[variant][.exe]` family, `extra_args` ≤32 entries ×256 B, `key`/`fec` ≤256 B, no control chars)
+- `server_list.json` - MCPE server configurations (targets, ports, proxy modes; `udp_speeder.binary_path` basename must match the `speederv2[variant][.exe]` family, `extra_args` ≤32 entries ×256 B, `key`/`fec` ≤256 B, no control chars). An entry that fails validation does not stop the process: it is loaded disabled (reason in the ERROR log and `config_error` in the server API, never started), a reload keeps that server's previous valid config, and a missing or duplicate `id` still fails the load. `nethernet_identity_file` and `xbox_token_path` must stay inside the program directory (relative without `..`, or absolute under the working directory), and the Xbox token cache refuses to overwrite or delete a file that is not a token cache
 - `proxy_outbounds.json` - Upstream proxy nodes (SS, VMess, Hysteria2)
 
 All config managers write through `atomicWriteFile`/`writeFileAtomically` with mode `0600` (POSIX owner-only; Windows uses `MoveFileEx` for atomic replace). API authentication reads an in-memory snapshot of the `api_keys` table (`internal/api/api_key_cache.go`, 30 s TTL, immediate reload when keys are created or deleted) instead of a DB hit per request, and the access log is enqueued to a bounded async writer flushed on shutdown.

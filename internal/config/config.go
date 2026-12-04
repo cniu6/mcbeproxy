@@ -198,6 +198,18 @@ type ServerConfig struct {
 	AutoSelectBlockedNodes map[string]*NodeAutoSelectBlock `json:"auto_select_blocked_nodes,omitempty"`
 	resolvedIP             string
 	lastResolved           time.Time
+	// loadErr is set when the entry failed validation while loading the file.
+	// The entry is kept (so the next save does not silently drop it) but is
+	// forced disabled and refused by the listener. Never persisted.
+	loadErr string
+}
+
+// LoadError returns why this entry was loaded disabled ("" when it is valid).
+func (sc *ServerConfig) LoadError() string {
+	if sc == nil {
+		return ""
+	}
+	return sc.loadErr
 }
 
 // NodeAutoSelectBlock describes a per-server auto-select ban on a single node.
@@ -507,6 +519,12 @@ func (sc *ServerConfig) Validate() error {
 			return errors.New("latency_mode=fec_tunnel requires udp_speeder to be configured and enabled")
 		}
 	}
+	if err := validateLocalFilePath("nethernet_identity_file", sc.NetherNetIdentityFile); err != nil {
+		return err
+	}
+	if err := validateLocalFilePath("xbox_token_path", sc.XboxTokenPath); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -682,6 +700,7 @@ type ServerConfigDTO struct {
 	RakNetMTU                  int                    `json:"raknet_mtu,omitempty"`
 	DownstreamLimitKbps        int                    `json:"downstream_limit_kbps,omitempty"`
 	Status                     string                 `json:"status"` // running, stopped
+	ConfigError                string                 `json:"config_error,omitempty"`
 	ActiveSessions             int                    `json:"active_sessions"`
 	ActiveProxyClients         int                    `json:"active_proxy_clients"`
 	RawUDPClients              []RawUDPClientStatsDTO `json:"raw_udp_clients,omitempty"`
@@ -742,6 +761,7 @@ func (sc *ServerConfig) ToDTO(status string, activeSessions int) ServerConfigDTO
 		RakNetMTU:                     sc.RakNetMTU,
 		DownstreamLimitKbps:           sc.DownstreamLimitKbps,
 		Status:                        status,
+		ConfigError:                   sc.loadErr,
 		ActiveSessions:                activeSessions,
 		AutoPingEnabled:               sc.IsAutoPingEnabled(),
 		AutoPingIntervalMinutes:       sc.GetAutoPingIntervalMinutes(),
@@ -1228,30 +1248,63 @@ func (cm *ConfigManager) Load() error {
 		return fmt.Errorf("failed to parse config file: %w", err)
 	}
 
+	// One bad entry must not take every other server down with it (a tightened
+	// validation after an upgrade used to refuse to start the whole process).
+	// An entry that fails validation keeps the last valid version when there is
+	// one (reload), otherwise it is loaded disabled with the reason attached.
+	// Structural problems (unparsable file, missing or duplicate IDs) still
+	// fail the whole load because entries cannot be told apart.
 	seenIDs := make(map[string]struct{}, len(configs))
+	fresh := make([]*ServerConfig, 0, len(configs))
+	var kept []*ServerConfig
 	for _, config := range configs {
 		config.Normalize()
+		if config.ID == "" {
+			return errors.New("server entry without id")
+		}
 		if _, exists := seenIDs[config.ID]; exists {
 			return fmt.Errorf("duplicate server ID %s", config.ID)
 		}
 		seenIDs[config.ID] = struct{}{}
 		if err := config.Validate(); err != nil {
-			return fmt.Errorf("invalid config for server %s: %w", config.ID, err)
+			if old := cm.lastValidServer(config.ID); old != nil {
+				logger.Error("Server %s: new config is invalid (%v); keeping the previous valid config", config.ID, err)
+				kept = append(kept, old)
+				continue
+			}
+			logger.Error("Server %s: invalid config (%v); loaded disabled until it is fixed", config.ID, err)
+			config.Enabled = false
+			config.loadErr = err.Error()
 		}
+		fresh = append(fresh, config)
 	}
 
 	// DNS runs without holding cm.mu (and in parallel): a slow or blackholed
 	// resolver used to freeze every config read for len(servers)×10s.
-	cm.resolveTargets(context.Background(), configs)
+	cm.resolveTargets(context.Background(), fresh)
 
-	newServers := make(map[string]*ServerConfig)
-	for _, config := range configs {
+	newServers := make(map[string]*ServerConfig, len(fresh)+len(kept))
+	for _, config := range fresh {
+		newServers[config.ID] = config
+	}
+	for _, config := range kept {
 		newServers[config.ID] = config
 	}
 
 	cm.mu.Lock()
 	cm.servers = newServers
 	cm.mu.Unlock()
+	return nil
+}
+
+// lastValidServer returns the currently published config for id when it is a
+// valid one, so a reload can fall back to it instead of dropping the server.
+func (cm *ConfigManager) lastValidServer(id string) *ServerConfig {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	if server := cm.servers[id]; server != nil && server.loadErr == "" {
+		return server
+	}
 	return nil
 }
 
@@ -1331,6 +1384,7 @@ func (cm *ConfigManager) AddServer(config *ServerConfig) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
+	config.loadErr = ""
 
 	cm.resolveTargets(context.Background(), []*ServerConfig{config})
 
@@ -1351,6 +1405,7 @@ func (cm *ConfigManager) UpdateServer(id string, config *ServerConfig) error {
 	if err := config.Validate(); err != nil {
 		return err
 	}
+	config.loadErr = ""
 
 	cm.resolveTargets(context.Background(), []*ServerConfig{config})
 
